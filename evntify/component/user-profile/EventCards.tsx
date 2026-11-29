@@ -5,6 +5,7 @@ import { BadgeCheck, CalendarDays, CalendarPlus, CircleCheck, Clock, MapPin, QrC
 import type { PastEvent, UpcomingEvent } from "@/app/actions/registration";
 import { cancelRegistration } from "@/app/actions/registration";
 import ConfirmDialog from "@/component/ui/confirm-dialog";
+import { buildGoogleCalendarUrl } from "@/lib/calendar";
 
 export function UpcomingCard({ e }: { e: UpcomingEvent }) {
   const [modalOpen, setModalOpen] = useState(false);
@@ -115,7 +116,28 @@ export function UpcomingCard({ e }: { e: UpcomingEvent }) {
               <QrCode className="size-3" />
               View ticket
             </button>
-            <button className="flex items-center gap-1 rounded-lg bg-surface-high px-3 py-2 text-[11px] font-bold tracking-[0.44px] text-body hover:bg-surface-highest transition">
+            <button
+              type="button"
+              onClick={() => {
+                const origin = typeof window !== "undefined" ? window.location.origin : "";
+                const eventUrl = e.slug && origin ? `${origin}/events/${e.slug}` : "";
+                const detailParts = [
+                  e.description,
+                  e.qrCode && !e.isWaitlisted ? `Ticket Code: ${e.qrCode}` : "",
+                  eventUrl ? `Event Details: ${eventUrl}` : "",
+                ].filter(Boolean);
+
+                const url = buildGoogleCalendarUrl({
+                  title: e.title,
+                  startsAt: e.startsAt,
+                  endsAt: e.endsAt,
+                  location: e.venue,
+                  details: detailParts.join("\n"),
+                });
+                window.open(url, "_blank", "noopener,noreferrer");
+              }}
+              className="flex items-center gap-1 rounded-lg bg-surface-high px-3 py-2 text-[11px] font-bold tracking-[0.44px] text-body hover:bg-surface-highest transition"
+            >
               <CalendarPlus className="size-3" />
               Add to calendar
             </button>

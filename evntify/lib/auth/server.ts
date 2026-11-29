@@ -96,7 +96,7 @@ export const getCurrentProfile = cache(async (): Promise<ServerUserProfile | nul
     .from("profiles")
     .select("id, full_name, role, department, student_number, college_id, email")
     .eq("id", user.id)
-    .single();
+    .maybeSingle();
 
   if (profileErr) {
     console.error("[getCurrentProfile] Profile lookup error:", profileErr.message);
@@ -135,7 +135,9 @@ export async function requireUser(nextPath?: string): Promise<{ user: User; prof
 
   const profile = await getCurrentProfile();
   if (!profile) {
-    redirect("/signin");
+    const supabase = await createClient();
+    await supabase.auth.signOut().catch(() => {});
+    redirect("/signin?error=account-removed");
   }
 
   return { user, profile };

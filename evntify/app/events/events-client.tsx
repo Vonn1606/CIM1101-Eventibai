@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useEffect, useTransition } from "react";
+import { useRouter } from "next/navigation";
 import EventsNavbar from "@/component/dashboard/events/eventsnavbar";
 import FeaturedCarousel from "@/component/dashboard/featuredeventhero";
 import EventGridCard from "@/component/dashboard/events/eventgridcard";
@@ -8,29 +9,67 @@ import SortSelect, { type SortOption } from "@/component/dashboard/events/sortse
 import type { EventDetail, FeaturedEvent, CampusEvent } from "@/types/events";
 import SiteFooter from "@/component/layout/site-footer";
 import { DEPARTMENTS, type DepartmentId } from "@/lib/department";
+import { isEventConcluded } from "@/lib/events";
 
 interface EventsClientProps {
   initialEvents: (CampusEvent | EventDetail)[];
   featuredEvents?: FeaturedEvent[];
+  initialQuery?: string;
+  initialCollege?: string;
+  initialLimit?: number;
+  hasMore?: boolean;
+  totalCount?: number;
 }
 
-export default function EventsClient({ initialEvents, featuredEvents = [] }: EventsClientProps) {
-  const [searchQuery, setSearchQuery] = useState("");
-  const [activeCollege, setActiveCollege] = useState<DepartmentId | "all">("all");
+export default function EventsClient({
+  initialEvents,
+  featuredEvents = [],
+  initialQuery = "",
+  initialCollege = "all",
+  initialLimit = 24,
+  hasMore = false,
+  totalCount,
+}: EventsClientProps) {
+  const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const [searchQuery, setSearchQuery] = useState(initialQuery);
+  const [activeCollege, setActiveCollege] = useState<DepartmentId | "all">(
+    (initialCollege as DepartmentId | "all") || "all"
+  );
   const [sortOption, setSortOption] = useState<SortOption>("date");
 
-  // Filter and sort events
+  // Debounced URL sync for server-side search & college filter
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    const normInit = initialQuery.trim();
+    if (trimmed === normInit && activeCollege === initialCollege) return;
+
+    const timer = setTimeout(() => {
+      const sp = new URLSearchParams();
+      if (trimmed) sp.set("q", trimmed);
+      if (activeCollege !== "all") sp.set("college", activeCollege);
+      const qs = sp.toString();
+      startTransition(() => {
+        router.replace(qs ? `/events?${qs}` : "/events", { scroll: false });
+      });
+    }, 300);
+
+    return () => clearTimeout(timer);
+  }, [searchQuery, activeCollege, initialQuery, initialCollege, router]);
+
+  // Filter and sort events (instant fast-path over loaded events + defensive concluded check)
   const filteredEvents = useMemo(() => {
-    let list = [...initialEvents];
+    let list = initialEvents.filter((e) => !isEventConcluded(e));
 
     // Filter by search query
     if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase();
+      const q = searchQuery.trim().toLowerCase();
       list = list.filter(
         (e) =>
           e.title.toLowerCase().includes(q) ||
-          ("org" in e && (e.org as string).toLowerCase().includes(q)) ||
-          (("summary" in e && typeof e.summary === "string") ? e.summary.toLowerCase().includes(q) : false) ||
+          ("org" in e && typeof e.org === "string" && e.org.toLowerCase().includes(q)) ||
+          ("orgName" in e && typeof e.orgName === "string" && e.orgName.toLowerCase().includes(q)) ||
+          ("summary" in e && typeof e.summary === "string" && e.summary.toLowerCase().includes(q)) ||
           e.venue.toLowerCase().includes(q)
       );
     }
@@ -113,21 +152,47 @@ export default function EventsClient({ initialEvents, featuredEvents = [] }: Eve
               All Campus Events
             </h1>
             <span className="text-xs font-semibold text-neutral-500">
-              Showing {filteredEvents.length} event{filteredEvents.length === 1 ? "" : "s"}
+              {isPending
+                ? "Searching..."
+                : `Showing ${filteredEvents.length}${typeof totalCount === "number" && totalCount > filteredEvents.length ? ` of ${totalCount}` : ""} event${filteredEvents.length === 1 ? "" : "s"}`}
             </span>
           </div>
 
           {/* Grid of Events */}
           {filteredEvents.length > 0 ? (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {filteredEvents.map((evt) => (
-                <EventGridCard key={evt.id} event={evt as EventDetail} />
-              ))}
-            </div>
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                {filteredEvents.map((evt) => (
+                  <EventGridCard key={evt.id} event={evt as EventDetail} />
+                ))}
+              </div>
+              {hasMore && (
+                <div className="flex justify-center pt-2">
+                  <button
+                    type="button"
+                    disabled={isPending}
+                    onClick={() => {
+                      const sp = new URLSearchParams();
+                      if (searchQuery.trim()) sp.set("q", searchQuery.trim());
+                      if (activeCollege !== "all") sp.set("college", activeCollege);
+                      sp.set("limit", String(initialLimit + 24));
+                      startTransition(() => {
+                        router.replace(`/events?${sp.toString()}`, { scroll: false });
+                      });
+                    }}
+                    className="px-5 py-2.5 rounded-xl bg-white border border-neutral-200 text-xs font-bold text-neutral-700 hover:bg-neutral-50 shadow-sm transition disabled:opacity-60"
+                  >
+                    {isPending ? "Loading..." : "Load More Events"}
+                  </button>
+                </div>
+              )}
+            </>
           ) : (
             <div className="rounded-2xl border border-neutral-200 bg-white p-12 text-center shadow-sm">
               <p className="text-base font-bold text-neutral-800">
-                No events matched your search or filter.
+                {searchQuery.trim()
+                  ? `No events matched "${searchQuery.trim()}".`
+                  : "No events matched your search or filter."}
               </p>
               <p className="mt-1 text-xs text-neutral-500">
                 Try clearing the search box or selecting &ldquo;All Colleges&rdquo;.

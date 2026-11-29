@@ -13,6 +13,7 @@ export interface UserOrganization {
   category?: string | null;
   memberCount?: number;
   upcomingEventsCount?: number;
+  isSuspended?: boolean;
 }
 
 /**
@@ -21,8 +22,10 @@ export interface UserOrganization {
  */
 const getMyOrganizationsCached = cache(async (userId: string): Promise<UserOrganization[]> => {
   const supabase = await createClient();
+  // Select without `status` column — it's added by migration 20261128000003 which may not
+  // be applied yet. Derive suspension state from `is_suspended` only to avoid DB errors.
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data, error } = await (supabase as any)
+  let orgRes = await (supabase as any)
     .from("organization_members")
     .select(`
       position,
@@ -34,10 +37,35 @@ const getMyOrganizationsCached = cache(async (userId: string): Promise<UserOrgan
         short_name,
         initials,
         college_id,
+        is_suspended,
         colleges ( name, short_name )
       )
     `)
     .eq("user_id", userId);
+
+  // Fallback if any other column is missing
+  if (orgRes.error && String(orgRes.error.message ?? "").includes("does not exist")) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    orgRes = await (supabase as any)
+      .from("organization_members")
+      .select(`
+        position,
+        organization_id,
+        organizations (
+          id,
+          name,
+          dept_label,
+          short_name,
+          initials,
+          college_id,
+          is_suspended,
+          colleges ( name, short_name )
+        )
+      `)
+      .eq("user_id", userId);
+  }
+
+  const { data, error } = orgRes;
 
   if (error || !data) return [];
 
@@ -61,6 +89,7 @@ const getMyOrganizationsCached = cache(async (userId: string): Promise<UserOrgan
         category,
         memberCount: 1,
         upcomingEventsCount: 0,
+        isSuspended: Boolean(org.is_suspended),
       });
     }
   });
@@ -162,17 +191,18 @@ export async function getMyOrganizations(
  * without issuing another database query.
  */
 export async function resolveActiveOrgId(orgs: UserOrganization[]): Promise<string | null> {
-  if (orgs.length === 0) return null;
+  const activeOrgs = orgs.filter((o) => !o.isSuspended);
+  if (activeOrgs.length === 0) return null;
 
   const cookieStore = await cookies();
   const savedOrgId = cookieStore.get("active_org_id")?.value;
 
   if (savedOrgId) {
-    const valid = orgs.some((o) => o.id === savedOrgId);
+    const valid = activeOrgs.some((o) => o.id === savedOrgId);
     if (valid) return savedOrgId;
   }
 
-  return orgs[0].id;
+  return activeOrgs[0].id;
 }
 
 /**

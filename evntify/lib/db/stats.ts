@@ -358,10 +358,12 @@ export type OrganizerItem = {
   name: string;
   role: string;
   org: string;
+  organizations: { id: string; name: string; position: string }[];
   college: string;
   email: string;
   pendingProposals: number;
   activeEvents: number;
+  approvedEvents: number;
 };
 
 type OrganizerProfileRow = {
@@ -410,7 +412,7 @@ export const getOrganizers = cache(async (): Promise<OrganizerItem[]> => {
   if (orgIds.size > 0) {
     const ids = Array.from(orgIds);
 
-    const [pendingRes, activeRes] = await Promise.all([
+    const [pendingRes, activeRes, approvedRes] = await Promise.all([
       supabase
         .from("event_approvals")
         .select("events!inner(organization_id)")
@@ -424,6 +426,13 @@ export const getOrganizers = cache(async (): Promise<OrganizerItem[]> => {
         .in("organization_id", ids)
         .eq("approval", "approved")
         .eq("status", "open") as unknown as Promise<{
+          data: Array<{ organization_id: string | null }> | null;
+        }>,
+      supabase
+        .from("events")
+        .select("organization_id")
+        .in("organization_id", ids)
+        .eq("approval", "approved") as unknown as Promise<{
           data: Array<{ organization_id: string | null }> | null;
         }>,
     ]);
@@ -440,22 +449,60 @@ export const getOrganizers = cache(async (): Promise<OrganizerItem[]> => {
         if (oid) activeByOrg[oid] = (activeByOrg[oid] ?? 0) + 1;
       });
     }
+    const approvedByOrg: Record<string, number> = {};
+    if (approvedRes.data) {
+      approvedRes.data.forEach((r) => {
+        const oid = r.organization_id;
+        if (oid) approvedByOrg[oid] = (approvedByOrg[oid] ?? 0) + 1;
+      });
+    }
+
+    return data.map((p) => {
+      const members = Array.isArray(p.organization_members) ? p.organization_members : [];
+      const member = members[0] ?? null;
+      const orgId = member?.organization_id ?? undefined;
+      const organizations = members
+        .filter((m): m is { position: string | null; organization_id: string; organizations: { name: string | null } | null } =>
+          Boolean(m.organization_id)
+        )
+        .map((m) => ({
+          id: m.organization_id,
+          name: m.organizations?.name ?? "Unknown Organization",
+          position: m.position ?? "Member",
+        }));
+
+      const approvedEvents = organizations.reduce(
+        (sum, o) => sum + (approvedByOrg[o.id] ?? 0),
+        0
+      );
+
+      return {
+        id: p.id,
+        name: p.full_name ?? "Unknown",
+        role: member?.position ?? "Member",
+        org: member?.organizations?.name ?? "Unaffiliated",
+        organizations,
+        college: p.colleges?.name ?? "Unknown",
+        email: p.email ?? (p.student_number ? `${p.student_number}@ue.edu.ph` : ""),
+        pendingProposals: orgId ? (pendingByOrg[orgId] ?? 0) : 0,
+        activeEvents: orgId ? (activeByOrg[orgId] ?? 0) : 0,
+        approvedEvents,
+      };
+    });
   }
 
-  return data.map((p) => {
-    const member = Array.isArray(p.organization_members) ? p.organization_members[0] : null;
-    const orgId = member?.organization_id ?? undefined;
-    return {
-      id: p.id,
-      name: p.full_name ?? "Unknown",
-      role: member?.position ?? "Member",
-      org: member?.organizations?.name ?? "Unaffiliated",
-      college: p.colleges?.name ?? "Unknown",
-      email: p.email ?? (p.student_number ? `${p.student_number}@ue.edu.ph` : ""),
-      pendingProposals: orgId ? (pendingByOrg[orgId] ?? 0) : 0,
-      activeEvents: orgId ? (activeByOrg[orgId] ?? 0) : 0,
-    };
-  });
+  return data.map((p) => ({
+    id: p.id,
+    name: p.full_name ?? "Unknown",
+    role: "Member",
+    org: "Unaffiliated",
+    organizations: [],
+    college: p.colleges?.name ?? "Unknown",
+    email: p.email ?? (p.student_number ? `${p.student_number}@ue.edu.ph` : ""),
+    pendingProposals: 0,
+    activeEvents: 0,
+    approvedEvents: 0,
+  }));
 });
 
 export type FeaturedEventItem = {
@@ -617,74 +664,164 @@ export const getCalendarEvents = cache(async (
 
 // ── Organizations Directory (Admin A1) ────────────────────────────────────────
 
-export type OrganizationSummary = {
+export type OrganizationItem = {
   id: string;
   name: string;
   shortName: string;
+  initials: string;
   college: string;
   collegeSlug: string;
-  leadOrganizer: string;
+  leadName: string;
   memberCount: number;
   upcomingEvents: number;
-  isSuspended: boolean;
-  isActive: boolean;
+  status: "active" | "suspended";
+  suspendedReason?: string | null;
 };
 
-export const getOrganizations = cache(async (): Promise<OrganizationSummary[]> => {
+export type OrganizationSummary = OrganizationItem;
+
+type OrgMemberRow = {
+  position: string | null;
+  profiles: { full_name: string | null } | null;
+};
+
+type OrgQueryRow = {
+  id: string;
+  name: string;
+  short_name: string | null;
+  initials: string | null;
+  dept_label: string | null;
+  // `status` column added by migration 20261128000003 — may not exist yet; derive from is_suspended
+  status?: string | null;
+  is_suspended: boolean | null;
+  suspended_reason: string | null;
+  colleges: { name: string | null; slug: string | null } | null;
+  organization_members: OrgMemberRow[] | null;
+};
+
+function getPositionRank(pos?: string | null): number {
+  const p = (pos ?? "").toLowerCase();
+  if (/\bpresident\b/.test(p) && !/vice/.test(p)) return 5;
+  if (/lead|chair|head/.test(p)) return 4;
+  if (/vice|vp/.test(p)) return 3;
+  if (/secretary|treasurer|director|officer/.test(p)) return 2;
+  return 1;
+}
+
+export const getOrganizations = cache(async (): Promise<OrganizationItem[]> => {
   const supabase = await createClient();
   const nowIso = new Date().toISOString();
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data, error } = await (supabase as any)
+  // Select without `status` column (added by migration 20261128000003 which may not be applied yet).
+  // `status` is derived from `is_suspended` below so we never need the column here.
+  let res = (await supabase
     .from("organizations")
     .select(`
-      id, name, short_name, dept_label, is_suspended,
+      id, name, short_name, initials, dept_label, is_suspended, suspended_reason,
       colleges ( name, slug ),
-      organization_members ( position, profiles ( full_name ) ),
-      events ( id, approval, status, starts_at )
+      organization_members ( position, profiles ( full_name ) )
     `)
-    .order("name", { ascending: true });
+    .order("name", { ascending: true })) as unknown as {
+      data: OrgQueryRow[] | null;
+      error: { message: string } | null;
+    };
+
+  // Fallback: if suspended_reason column is also missing (pre-migration), retry without it
+  if (res.error && res.error.message.includes("does not exist")) {
+    res = (await supabase
+      .from("organizations")
+      .select(`
+        id, name, short_name, initials, dept_label, is_suspended,
+        colleges ( name, slug ),
+        organization_members ( position, profiles ( full_name ) )
+      `)
+      .order("name", { ascending: true })) as unknown as {
+        data: OrgQueryRow[] | null;
+        error: { message: string } | null;
+      };
+  }
+
+  const { data, error } = res;
 
   if (error || !data) {
     console.error("[getOrganizations] Failed to fetch organizations:", error?.message);
     return [];
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  return (data as any[]).map((row) => {
+  const orgIds = data.map((r) => r.id);
+  const memberCountByOrg: Record<string, number> = {};
+  const upcomingByOrg: Record<string, number> = {};
+
+  if (orgIds.length > 0) {
+    const [rpcRes, eventsRes] = await Promise.all([
+      supabase.rpc("get_organization_member_counts", { p_org_ids: orgIds }) as unknown as Promise<{
+        data: Array<{ organization_id: string; member_count: number }> | null;
+        error: { message: string } | null;
+      }>,
+      supabase
+        .from("events")
+        .select("organization_id")
+        .in("organization_id", orgIds)
+        .gte("starts_at", nowIso)
+        .neq("status", "cancelled") as unknown as Promise<{
+          data: Array<{ organization_id: string }> | null;
+        }>,
+    ]);
+
+    if (!rpcRes.error && rpcRes.data) {
+      rpcRes.data.forEach((r) => {
+        memberCountByOrg[r.organization_id] = Number(r.member_count ?? 0);
+      });
+    }
+    if (eventsRes.data) {
+      eventsRes.data.forEach((ev) => {
+        if (ev.organization_id) {
+          upcomingByOrg[ev.organization_id] = (upcomingByOrg[ev.organization_id] ?? 0) + 1;
+        }
+      });
+    }
+  }
+
+  return data.map((row) => {
     const members = Array.isArray(row.organization_members) ? row.organization_members : [];
-    const leadMember =
-      members.find((m: { position?: string }) =>
-        /president|lead|chair|head/i.test(m.position ?? "")
-      ) ?? members[0];
-    const leadOrganizer: string = leadMember?.profiles?.full_name ?? "None";
-    const memberCount = members.length;
+    const sortedMembers = [...members].sort(
+      (a, b) => getPositionRank(b.position) - getPositionRank(a.position)
+    );
+    const leadName = sortedMembers[0]?.profiles?.full_name ?? "Unassigned";
+    const memberCount = memberCountByOrg[row.id] ?? members.length;
+    const upcomingEvents = upcomingByOrg[row.id] ?? 0;
 
-    const events = Array.isArray(row.events) ? row.events : [];
-    const upcomingEvents = events.filter(
-      (ev: { approval?: string; status?: string; starts_at?: string | null }) =>
-        ev.approval === "approved" &&
-        !["draft", "suspended", "cancelled", "completed"].includes(ev.status ?? "") &&
-        (!ev.starts_at || ev.starts_at >= nowIso)
-    ).length;
+    // Derive status from is_suspended (status column may not exist yet in DB)
+    const status: "active" | "suspended" =
+      Boolean(row.is_suspended) ? "suspended" : "active";
 
-    const isSuspended = Boolean(row.is_suspended);
-    const collegeSlug: string = row.colleges?.slug ?? "";
-    const collegeName: string =
+    const collegeSlug = row.colleges?.slug ?? "";
+    const college =
       row.colleges?.name ??
       (isDepartmentId(collegeSlug) ? getDepartment(collegeSlug).label : row.dept_label ?? "Unassigned");
+
+    const initials =
+      row.initials ||
+      row.short_name?.slice(0, 3).toUpperCase() ||
+      row.name
+        .split(/\s+/)
+        .map((w) => w[0])
+        .join("")
+        .slice(0, 2)
+        .toUpperCase();
 
     return {
       id: row.id,
       name: row.name,
       shortName: row.short_name ?? "",
-      college: collegeName,
+      initials,
+      college,
       collegeSlug,
-      leadOrganizer,
+      leadName,
       memberCount,
       upcomingEvents,
-      isSuspended,
-      isActive: memberCount > 0 && !isSuspended,
+      status,
+      suspendedReason: row.suspended_reason ?? null,
     };
   });
 });

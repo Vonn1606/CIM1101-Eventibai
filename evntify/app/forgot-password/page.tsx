@@ -16,10 +16,10 @@ export default function ForgotPasswordPage() {
     setLoading(true);
 
     const supabase = createClient();
-    const origin = window.location.origin;
+    const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || window.location.origin).replace(/\/+$/, "");
     const { error: resetError } = await supabase.auth.resetPasswordForEmail(
       email,
-      { redirectTo: `${origin}/reset-password` }
+      { redirectTo: `${siteUrl}/auth/callback?next=/reset-password` }
     );
 
     if (resetError) {

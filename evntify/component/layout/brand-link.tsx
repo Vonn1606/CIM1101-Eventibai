@@ -1,8 +1,19 @@
 "use client";
 
+import { useSyncExternalStore } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useAuth } from "@/lib/use-auth";
+
+const emptySubscribe = () => () => {};
+
+function useIsHydrated(): boolean {
+  return useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false
+  );
+}
 
 interface BrandLinkProps {
   className?: string;
@@ -22,13 +33,15 @@ export default function BrandLink({
   src = "/eventifytxt-cropped.svg",
 }: BrandLinkProps) {
   const { role } = useAuth();
+  const hydrated = useIsHydrated();
+  const effectiveRole = hydrated ? role : "guest";
 
   const href =
-    role === "admin"
+    effectiveRole === "admin"
       ? "/admin"
-      : role === "organizer"
+      : effectiveRole === "organizer"
         ? "/organizer-dashboard"
-        : role === "student"
+        : effectiveRole === "student"
           ? "/events"
           : "/";
 

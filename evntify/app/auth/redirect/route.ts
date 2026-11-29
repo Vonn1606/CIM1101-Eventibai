@@ -26,15 +26,18 @@ export async function GET(request: Request) {
     }
 
     // Single DB query to determine role
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data: profile } = await (supabase as any)
+    const { data: profile } = await supabase
       .from("profiles")
       .select("role")
       .eq("id", user.id)
-      .single();
+      .maybeSingle();
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const role = (profile as any)?.role as string | undefined;
+    if (!profile) {
+      await supabase.auth.signOut().catch(() => {});
+      return NextResponse.redirect(`${origin}/signin?error=account-removed`);
+    }
+
+    const role = profile.role as string | undefined;
     // P0-3: Admin -> /admin, Organizer -> /organizer-dashboard, Student -> /events.
     // If a specific valid `next` was provided, it takes precedence.
     const home =

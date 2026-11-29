@@ -28,10 +28,13 @@ export async function signUp(input: z.infer<typeof signUpSchema>): Promise<AuthA
   if (collegeError) return { error: "Could not verify your college. Please try again." };
   if (!collegeRow) return { error: "Please select a valid college" };
 
+  const siteUrl = (process.env.NEXT_PUBLIC_SITE_URL || "http://localhost:3000").replace(/\/+$/, "");
+
   const { error } = await supabase.auth.signUp({
     email,
     password,
     options: {
+      emailRedirectTo: `${siteUrl}/auth/callback?next=/auth/redirect`,
       data: {
         full_name,
         student_number,

@@ -60,12 +60,10 @@ export async function proxy(request: NextRequest) {
       .single();
 
 
-    if (profileError) {
-      console.error("proxy: failed to load profile for admin guard:", profileError);
-      return supabaseResponse;
-    }
-
-    if (profile?.role !== "admin") {
+    if (profileError || profile?.role !== "admin") {
+      if (profileError) {
+        console.error("proxy: failed to load profile for admin guard:", profileError);
+      }
       const url = request.nextUrl.clone();
       url.pathname = "/my-events";
       const redirectResponse = NextResponse.redirect(url);

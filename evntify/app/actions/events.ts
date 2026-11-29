@@ -4,6 +4,8 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { getActiveOrgId } from "@/lib/db/active-org";
+import { getOrgRoster } from "@/lib/db/organizer";
+import { MIN_LEAD_DAYS, getManilaFutureIsoDate } from "@/lib/events";
 
 /* --------------------------------------------------------------------------
    submitEvent – inserts a new event into the events table for SAO review
@@ -40,6 +42,7 @@ const submitEventSchema = z.object({
     .string()
     .regex(/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/, "Invalid banner hex color")
     .optional(),
+  idempotencyKey: z.string().max(32).optional(),
 });
 
 export type SubmitEventInput = z.infer<typeof submitEventSchema>;
@@ -108,325 +111,367 @@ export async function checkVenueAvailability(
 export async function submitEvent(
   input: SubmitEventInput
 ): Promise<SubmitEventResult> {
-  const supabase = await createClient();
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
-  if (authError || !user) return { error: "You must be signed in." };
+  try {
+    const supabase = await createClient();
+    const {
+      data: { user },
+      error: authError,
+    } = await supabase.auth.getUser();
+    if (authError || !user) return { error: "You must be signed in." };
 
-  const parsed = submitEventSchema.safeParse(input);
-  if (!parsed.success) {
-    return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
-  }
-
-  const {
-    title,
-    venue,
-    venueId: inputVenueId,
-    organizationId: inputOrgId,
-    collegeId,
-    category,
-    description,
-    date,
-    startTime,
-    endTime,
-    capacity,
-    memo,
-    registrationDeadline,
-    qrEnabled,
-    doorsOpenNote,
-    coordinatorName,
-    coordinatorEmail,
-    coordinatorPhone,
-    bannerColor,
-  } = parsed.data;
-
-  // Verify or resolve the organiser's organisation on the server
-  let orgId = inputOrgId;
-  if (orgId) {
-    const { data: verifiedMember } = await supabase
-      .from("organization_members")
-      .select("organization_id")
-      .eq("user_id", user.id)
-      .eq("organization_id", orgId)
-      .maybeSingle();
-
-    if (!verifiedMember) {
-      // Check if user is an admin
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("role")
-        .eq("id", user.id)
-        .single();
-
-      if (profile?.role !== "admin") {
-        return { error: "You are not an authorized member of the selected organization." };
-      }
+    const parsed = submitEventSchema.safeParse(input);
+    if (!parsed.success) {
+      return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
     }
-  } else {
-    const active = await getActiveOrgId(supabase, user.id);
-    if (active) {
-      orgId = active;
-    } else {
-      const { data: memberData } = await supabase
+
+    const {
+      title,
+      venue,
+      venueId: inputVenueId,
+      organizationId: inputOrgId,
+      collegeId,
+      category,
+      description,
+      date,
+      startTime,
+      endTime,
+      capacity,
+      memo,
+      registrationDeadline,
+      qrEnabled,
+      doorsOpenNote,
+      coordinatorName,
+      coordinatorEmail,
+      coordinatorPhone,
+      bannerColor,
+      idempotencyKey,
+    } = parsed.data;
+
+    // Verify or resolve the organiser's organisation on the server
+    let orgId = inputOrgId;
+    if (orgId) {
+      const { data: verifiedMember } = await supabase
         .from("organization_members")
         .select("organization_id")
         .eq("user_id", user.id)
-        .limit(1)
+        .eq("organization_id", orgId)
         .maybeSingle();
 
-      if (memberData) {
-        orgId = memberData.organization_id;
-      } else {
-        // Check if admin
+      if (!verifiedMember) {
+        // Check if user is an admin
         const { data: profile } = await supabase
           .from("profiles")
           .select("role")
           .eq("id", user.id)
           .single();
 
-        if (profile?.role === "admin") {
-          const { data: defaultOrg } = await supabase
-            .from("organizations")
-            .select("id")
-            .limit(1)
-            .maybeSingle();
-          if (defaultOrg) {
-            orgId = defaultOrg.id;
-          } else {
-            return { error: "No campus organization found." };
-          }
+        if (profile?.role !== "admin") {
+          return { error: "You are not an authorized member of the selected organization." };
+        }
+      }
+    } else {
+      const active = await getActiveOrgId(supabase, user.id);
+      if (active) {
+        orgId = active;
+      } else {
+        const { data: memberData } = await supabase
+          .from("organization_members")
+          .select("organization_id")
+          .eq("user_id", user.id)
+          .limit(1)
+          .maybeSingle();
+
+        if (memberData) {
+          orgId = memberData.organization_id;
         } else {
-          return {
-            error:
-              "You are not affiliated with any recognized student organization. Please submit an application under 'Apply as Organizer' to receive approval from Student Affairs.",
-          };
+          // Check if admin
+          const { data: profile } = await supabase
+            .from("profiles")
+            .select("role")
+            .eq("id", user.id)
+            .single();
+
+          if (profile?.role === "admin") {
+            const { data: defaultOrg } = await supabase
+              .from("organizations")
+              .select("id")
+              .limit(1)
+              .maybeSingle();
+            if (defaultOrg) {
+              orgId = defaultOrg.id;
+            } else {
+              return { error: "No campus organization found." };
+            }
+          } else {
+            return {
+              error:
+                "You are not affiliated with any recognized student organization. Please submit an application under 'Apply as Organizer' to receive approval from Student Affairs.",
+            };
+          }
         }
       }
     }
-  }
 
-  // Resolve venue
-  let venueId: string | null = inputVenueId ?? null;
-  if (!venueId && venue) {
-    // Query #2 fix: use exact case-insensitive match (ilike without leading wildcard)
-    // so the index on venues.name can be used. Venue names from the dropdown are exact.
-    const { data: venueRow } = (await supabase
-      .from("venues")
-      .select("id")
-      .ilike("name", venue)
-      .limit(1)
-      .maybeSingle()) as { data: { id: string } | null };
-
-    venueId = venueRow?.id ?? null;
-  }
-
-  // Parse dates with explicit Manila offset (+08:00) so server timezone does not shift event times
-  let startsAt: string;
-  let endsAt: string | null = null;
-  let regDeadlineIso: string | null = null;
-  try {
-    const timeZoneSuffix = "+08:00";
-    const startTimeFormatted = startTime ? (startTime.length === 5 ? `${startTime}:00` : startTime) : "09:00:00";
-    startsAt = new Date(`${date}T${startTimeFormatted}${timeZoneSuffix}`).toISOString();
-
-    if (endTime) {
-      const endTimeFormatted = endTime.length === 5 ? `${endTime}:00` : endTime;
-      endsAt = new Date(`${date}T${endTimeFormatted}${timeZoneSuffix}`).toISOString();
-
-      if (new Date(endsAt).getTime() <= new Date(startsAt).getTime()) {
-        return { error: "Event end time must be after the start time." };
-      }
-    }
-
-    const nowManilaTime = new Date().getTime();
-    if (new Date(startsAt).getTime() <= nowManilaTime) {
-      return { error: "Event start date/time must be in the future." };
-    }
-
-    if (registrationDeadline) {
-      const deadlineDateFormatted = registrationDeadline.includes("T")
-        ? registrationDeadline
-        : `${registrationDeadline}T23:59:59`;
-      regDeadlineIso = new Date(`${deadlineDateFormatted}${deadlineDateFormatted.includes("+") ? "" : timeZoneSuffix}`).toISOString();
-
-      if (new Date(regDeadlineIso).getTime() >= new Date(startsAt).getTime()) {
-        return { error: "Registration deadline must be before the event start time." };
-      }
-    }
-  } catch {
-    return { error: "Invalid date or time entered. Please enter a valid date." };
-  }
-
-  // Check venue capacity and availability if venueId is selected
-  if (venueId) {
-    const { data: venueRow } = await supabase
-      .from("venues")
-      .select("id, name, capacity")
-      .eq("id", venueId)
+    // Verify organization is active (not suspended) and resolve authoritative collegeId.
+    // Select only `is_suspended` (exists before migration 20261128000003); skip `status`
+    // column to avoid Postgres errors when the migration has not been applied yet.
+    const orgLookup = await supabase
+      .from("organizations")
+      .select("college_id, is_suspended")
+      .eq("id", orgId)
       .maybeSingle();
 
-    if (!venueRow) {
-      return { error: "Selected venue was not found." };
-    }
+    const orgRow: { college_id: string | null; is_suspended: boolean } | null =
+      orgLookup.data ?? null;
 
-    if (capacity > venueRow.capacity) {
+    if (orgRow && orgRow.is_suspended) {
       return {
-        error: `Target capacity (${capacity}) exceeds maximum seating for ${venueRow.name} (${venueRow.capacity} seats).`,
+        error: "This organization is currently suspended and cannot submit new events.",
       };
     }
 
-    const effectiveEndsAt = endsAt || new Date(new Date(startsAt).getTime() + 2 * 60 * 60 * 1000).toISOString();
-    const venueCheck = await checkVenueAvailability(venueId, startsAt, effectiveEndsAt);
-    if (!venueCheck.available) {
-      return { error: venueCheck.conflictReason || "The selected venue has a scheduling conflict." };
-    }
-  }
+    const resolvedCollegeId = orgRow?.college_id ?? (collegeId || null);
 
-  // Slug: title → lowercase, spaces to dashes, keep alphanumeric
-  const slug =
-    title
-      .toLowerCase()
-      .replace(/[^a-z0-9\s-]/g, "")
-      .replace(/\s+/g, "-")
-      .slice(0, 60) +
-    "-" +
-    Date.now().toString(36);
+    // Resolve venue
+    let venueId: string | null = inputVenueId ?? null;
+    if (!venueId && venue) {
+      const { data: venueRow } = (await supabase
+        .from("venues")
+        .select("id")
+        .ilike("name", venue)
+        .limit(1)
+        .maybeSingle()) as { data: { id: string } | null };
 
-  const descText = description || memo || "";
-  const descArray = descText ? [descText] : [];
-
-  // Map tier to database enum access_tier
-  const tierKey = (parsed.data.tier ?? "").trim().toLowerCase();
-  const dbTier: "free_rsvp" | "tiered_rsvp" | "ticketed" | "vip_only" =
-    tierKey === "vip only" || tierKey === "vip_only"
-      ? "vip_only"
-      : tierKey === "ticketed"
-        ? "ticketed"
-        : tierKey === "tiered rsvp" || tierKey === "tiered_rsvp"
-          ? "tiered_rsvp"
-          : "free_rsvp";
-
-  // Attempt single-transaction RPC submit_event_proposal if available
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const { data: rpcEventId, error: rpcSubmitError } = await (supabase.rpc as any)(
-    "submit_event_proposal",
-    {
-      p_title: title,
-      p_slug: slug,
-      p_org_id: orgId,
-      p_college_id: collegeId ?? null,
-      p_venue_id: venueId,
-      p_starts_at: startsAt,
-      p_ends_at: endsAt,
-      p_reg_deadline: regDeadlineIso,
-      p_capacity: capacity,
-      p_category: category ?? "General",
-      p_tier: dbTier,
-      p_description: descArray,
-      p_summary: descText ? descText.slice(0, 160) : "",
-      p_memo: memo ?? null,
-      p_doors_open_note: doorsOpenNote ?? null,
-      p_coordinator_name: coordinatorName ?? null,
-      p_coordinator_email: coordinatorEmail ?? null,
-      p_coordinator_phone: coordinatorPhone ?? null,
-      p_banner_color: bannerColor ?? "#6c0c28",
-      p_qr_enabled: qrEnabled ?? true,
-    }
-  );
-
-  let newEventId = rpcEventId as string | null;
-
-  if (rpcSubmitError) {
-    const rpcMsg = rpcSubmitError.message || "";
-    // If error is an explicit business rule (capacity, conflict, authorization), fail immediately
-    if (
-      rpcMsg.includes("Target capacity") ||
-      rpcMsg.includes("scheduling conflict") ||
-      rpcMsg.includes("authorized")
-    ) {
-      return { error: rpcMsg };
+      venueId = venueRow?.id ?? null;
     }
 
-    // Fallback direct insert if function not yet applied in schema cache
-    // Build insert payload without undefined / un-migrated columns
+    // Enforce shared MIN_LEAD_DAYS rule in Asia/Manila
+    const minLeadDate = getManilaFutureIsoDate(MIN_LEAD_DAYS);
+    if (date < minLeadDate) {
+      return { error: `Events must be submitted at least ${MIN_LEAD_DAYS} days in advance.` };
+    }
+
+    // Parse dates with explicit Manila offset (+08:00) so server timezone does not shift event times
+    let startsAt: string;
+    let endsAt: string | null = null;
+    let regDeadlineIso: string | null = null;
+    try {
+      const timeZoneSuffix = "+08:00";
+      const startTimeFormatted = startTime ? (startTime.length === 5 ? `${startTime}:00` : startTime) : "09:00:00";
+      startsAt = new Date(`${date}T${startTimeFormatted}${timeZoneSuffix}`).toISOString();
+
+      if (endTime) {
+        const endTimeFormatted = endTime.length === 5 ? `${endTime}:00` : endTime;
+        endsAt = new Date(`${date}T${endTimeFormatted}${timeZoneSuffix}`).toISOString();
+
+        if (new Date(endsAt).getTime() <= new Date(startsAt).getTime()) {
+          return { error: "Event end time must be after the start time." };
+        }
+      }
+
+      const nowManilaTime = Date.now();
+      if (new Date(startsAt).getTime() <= nowManilaTime) {
+        return { error: "Event start date/time must be in the future." };
+      }
+
+      if (registrationDeadline) {
+        const deadlineDateFormatted = registrationDeadline.includes("T")
+          ? registrationDeadline
+          : `${registrationDeadline}T23:59:59`;
+        regDeadlineIso = new Date(`${deadlineDateFormatted}${deadlineDateFormatted.includes("+") ? "" : timeZoneSuffix}`).toISOString();
+
+        if (new Date(regDeadlineIso).getTime() >= new Date(startsAt).getTime()) {
+          return { error: "Registration deadline must be before the event start time." };
+        }
+      }
+    } catch {
+      return { error: "Invalid date or time entered. Please enter a valid date." };
+    }
+
+    // Check venue capacity and availability in parallel if venueId is selected
+    if (venueId) {
+      const effectiveEndsAt = endsAt || new Date(new Date(startsAt).getTime() + 2 * 60 * 60 * 1000).toISOString();
+      const [venueRes, venueCheck] = await Promise.all([
+        supabase.from("venues").select("id, name, capacity").eq("id", venueId).maybeSingle(),
+        checkVenueAvailability(venueId, startsAt, effectiveEndsAt),
+      ]);
+
+      const venueRow = venueRes.data;
+      if (!venueRow) {
+        return { error: "Selected venue was not found." };
+      }
+
+      if (capacity > venueRow.capacity) {
+        return {
+          error: `Target capacity (${capacity}) exceeds maximum seating for ${venueRow.name} (${venueRow.capacity} seats).`,
+        };
+      }
+
+      if (!venueCheck.available) {
+        return { error: venueCheck.conflictReason || "The selected venue has a scheduling conflict." };
+      }
+    }
+
+    // Slug: title → lowercase, spaces to dashes, keep alphanumeric + deterministic idempotency suffix when provided
+    const safeKey = idempotencyKey ? idempotencyKey.replace(/[^a-z0-9]/gi, "").toLowerCase() : "";
+    const slugSuffix = safeKey || Date.now().toString(36);
+    const slug =
+      title
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, "")
+        .replace(/\s+/g, "-")
+        .slice(0, 60) +
+      "-" +
+      slugSuffix;
+
+    if (safeKey) {
+      const { data: existingEvent } = await supabase
+        .from("events")
+        .select("id")
+        .eq("slug", slug)
+        .maybeSingle();
+      if (existingEvent) {
+        return { eventId: existingEvent.id };
+      }
+    }
+
+    const descText = description || memo || "";
+    const descArray = descText ? [descText] : [];
+
+    // Map tier to database enum access_tier
+    const tierKey = (parsed.data.tier ?? "").trim().toLowerCase();
+    const dbTier: "free_rsvp" | "tiered_rsvp" | "ticketed" | "vip_only" =
+      tierKey === "vip only" || tierKey === "vip_only"
+        ? "vip_only"
+        : tierKey === "ticketed"
+          ? "ticketed"
+          : tierKey === "tiered rsvp" || tierKey === "tiered_rsvp"
+            ? "tiered_rsvp"
+            : "free_rsvp";
+
+    // Attempt single-transaction RPC submit_event_proposal if available
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const eventInsertPayload: Record<string, any> = {
-      title,
-      slug,
-      organization_id: orgId,
-      college_id: collegeId ?? null,
-      venue_id: venueId,
-      starts_at: startsAt,
-      ends_at: endsAt,
-      registration_deadline: regDeadlineIso,
-      total_capacity: capacity,
-      category: category ?? "General",
-      tier: dbTier,
-      approval: "pending",
-      status: "draft",
-      description: descArray,
-      summary: descText ? descText.slice(0, 160) : "",
-      doors_open_note: doorsOpenNote ?? null,
-      coordinator_name: coordinatorName ?? null,
-      coordinator_email: coordinatorEmail ?? null,
-      coordinator_phone: coordinatorPhone ?? null,
-      banner_color: bannerColor ?? "#6c0c28",
-      created_by: user.id,
-    };
+    const { data: rpcEventId, error: rpcSubmitError } = await (supabase.rpc as any)(
+      "submit_event_proposal",
+      {
+        p_title: title,
+        p_slug: slug,
+        p_org_id: orgId,
+        p_college_id: resolvedCollegeId,
+        p_venue_id: venueId,
+        p_starts_at: startsAt,
+        p_ends_at: endsAt,
+        p_reg_deadline: regDeadlineIso,
+        p_capacity: capacity,
+        p_category: category ?? "General",
+        p_tier: dbTier,
+        p_description: descArray,
+        p_summary: descText ? descText.slice(0, 160) : "",
+        p_memo: memo ?? null,
+        p_doors_open_note: doorsOpenNote ?? null,
+        p_coordinator_name: coordinatorName ?? null,
+        p_coordinator_email: coordinatorEmail ?? null,
+        p_coordinator_phone: coordinatorPhone ?? null,
+        p_banner_color: bannerColor ?? "#6c0c28",
+        p_qr_enabled: qrEnabled ?? true,
+      }
+    );
 
-    if (typeof qrEnabled === "boolean") {
-      eventInsertPayload.qr_enabled = qrEnabled;
-    }
+    let newEventId = rpcEventId as string | null;
 
-    const firstAttempt = await supabase
-      .from("events")
-      .insert(eventInsertPayload as never)
-      .select("id")
-      .single();
+    if (rpcSubmitError) {
+      const rpcMsg = rpcSubmitError.message || "";
+      // If error is an explicit business rule (capacity, conflict, authorization), fail immediately
+      if (
+        rpcMsg.includes("Target capacity") ||
+        rpcMsg.includes("scheduling conflict") ||
+        rpcMsg.includes("authorized")
+      ) {
+        return { error: rpcMsg };
+      }
 
-    let insertData = firstAttempt.data as { id: string } | null;
-    let insertError = firstAttempt.error;
+      // Fallback direct insert if function not yet applied in schema cache
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const eventInsertPayload: Record<string, any> = {
+        title,
+        slug,
+        organization_id: orgId,
+        college_id: resolvedCollegeId,
+        venue_id: venueId,
+        starts_at: startsAt,
+        ends_at: endsAt,
+        registration_deadline: regDeadlineIso,
+        total_capacity: capacity,
+        category: category ?? "General",
+        tier: dbTier,
+        approval: "pending",
+        status: "draft",
+        description: descArray,
+        summary: descText ? descText.slice(0, 160) : "",
+        doors_open_note: doorsOpenNote ?? null,
+        coordinator_name: coordinatorName ?? null,
+        coordinator_email: coordinatorEmail ?? null,
+        coordinator_phone: coordinatorPhone ?? null,
+        banner_color: bannerColor ?? "#6c0c28",
+        created_by: user.id,
+      };
 
-    if (insertError && insertError.message?.includes("qr_enabled")) {
-      delete eventInsertPayload.qr_enabled;
-      const retryAttempt = await supabase
+      if (typeof qrEnabled === "boolean") {
+        eventInsertPayload.qr_enabled = qrEnabled;
+      }
+
+      const firstAttempt = await supabase
         .from("events")
         .insert(eventInsertPayload as never)
         .select("id")
         .single();
 
-      insertData = retryAttempt.data as { id: string } | null;
-      insertError = retryAttempt.error;
+      let insertData = firstAttempt.data as { id: string } | null;
+      let insertError = firstAttempt.error;
+
+      if (insertError && insertError.message?.includes("qr_enabled")) {
+        delete eventInsertPayload.qr_enabled;
+        const retryAttempt = await supabase
+          .from("events")
+          .insert(eventInsertPayload as never)
+          .select("id")
+          .single();
+
+        insertData = retryAttempt.data as { id: string } | null;
+        insertError = retryAttempt.error;
+      }
+
+      if (insertError || !insertData) return { error: insertError?.message ?? "Failed to create event" };
+
+      newEventId = insertData.id;
+
+      // Insert into event_approvals queue for admin review; roll back event if this fails
+      const { error: approvalInsertError } = await supabase
+        .from("event_approvals")
+        .insert({
+          event_id: newEventId,
+          submitted_by: user.id,
+          brief: descText || null,
+          seats_expected: capacity,
+          stage: "Awaiting Review",
+          decision_note: memo ?? null,
+        });
+
+      if (approvalInsertError) {
+        await supabase.from("events").delete().eq("id", newEventId);
+        return { error: "Failed to submit event for approval. Please try again." };
+      }
     }
 
-    if (insertError || !insertData) return { error: insertError?.message ?? "Failed to create event" };
+    revalidatePath("/organizer-dashboard");
+    revalidatePath("/admin/approvals");
+    revalidatePath("/admin");
 
-    newEventId = insertData.id;
-
-    // Insert into event_approvals queue for admin review (schema column is decision_note)
-    const { error: approvalInsertError } = await supabase
-      .from("event_approvals")
-      .insert({
-        event_id: newEventId,
-        submitted_by: user.id,
-        brief: descText || null,
-        seats_expected: capacity,
-        stage: "Awaiting Review",
-        decision_note: memo ?? null,
-      });
-
-    if (approvalInsertError) {
-      return { error: `Event created but approval submission failed: ${approvalInsertError.message}`, eventId: newEventId };
-    }
+    return { eventId: newEventId ?? undefined };
+  } catch (err) {
+    console.error("[submitEvent] Unexpected error:", err);
+    return { error: "Something went wrong while submitting your event. Please try again." };
   }
-
-  revalidatePath("/organizer-dashboard");
-  revalidatePath("/admin/approvals");
-  revalidatePath("/admin");
-
-  return { eventId: newEventId ?? undefined };
 }
 
 /* --------------------------------------------------------------------------
@@ -1025,8 +1070,26 @@ export async function fetchOrgRoster(eventId: string, eventCategory?: string) {
   if (!z.string().uuid().safeParse(eventId).success) {
     return { roster: [], error: "Invalid event ID." };
   }
-  const { getOrgRoster } = await import("@/lib/db/organizer");
-  const roster = await getOrgRoster(eventId, eventCategory);
+
+  const supabase = await createClient();
+  const [
+    {
+      data: { user },
+      error: authError,
+    },
+    { data: owns, error: ownsErr },
+  ] = await Promise.all([
+    supabase.auth.getUser(),
+    supabase.rpc("user_owns_event", { p_event: eventId }),
+  ]);
+
+  if (authError || !user) return { roster: [], error: "Not authenticated." };
+  if (ownsErr || !owns) {
+    return { roster: [], error: "You do not have permission to view this roster." };
+  }
+
+  // skipOwnershipCheck=true because we already verified above
+  const roster = await getOrgRoster(eventId, eventCategory, true, supabase);
   return { roster };
 }
 

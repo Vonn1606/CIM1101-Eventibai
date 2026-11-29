@@ -444,9 +444,13 @@
 .event-details-root .schedule__toprow {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   height: 24px;
   margin-bottom: 4px;
+}
+
+.event-details-root .schedule__cal-btn {
+  margin-top: 10px;
+  align-self: flex-start;
 }
 
 .event-details-root .schedule__toprow .eyebrow {

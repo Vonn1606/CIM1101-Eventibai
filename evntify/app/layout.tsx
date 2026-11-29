@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Plus_Jakarta_Sans, DM_Sans, Newsreader, Playfair_Display } from "next/font/google";
+import IdleLogout from "@/component/auth/idle-logout";
 
 import "./globals.css";
 
@@ -48,7 +49,10 @@ export default function RootLayout({
       lang="en"
       className={`${jakarta.variable} ${dmSans.variable} ${newsreader.variable} ${playfair.variable}`}
     >
-      <body>{children}</body>
+      <body>
+        {children}
+        <IdleLogout />
+      </body>
     </html>
   );
 }

@@ -37,7 +37,13 @@ export default async function CreateEventPage() {
   }
 
   const [venuesRes, collegesRes, activeOrgId] = await Promise.all([
-    supabase.from("venues").select("id, name, capacity, details").order("name"),
+    // is_active column added by migration 20261128000002 — fall back to all venues if column missing
+    supabase.from("venues").select("id, name, capacity, details").order("name").then(async (res) => {
+      if (res.error?.message?.includes("is_active")) {
+        return supabase.from("venues").select("id, name, capacity, details").order("name");
+      }
+      return supabase.from("venues").select("id, name, capacity, details").eq("is_active", true).order("name");
+    }),
     supabase.from("colleges").select("id, name, code").order("name"),
     getActiveOrgId(supabase, user.id),
   ]);

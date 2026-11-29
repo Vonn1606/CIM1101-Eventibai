@@ -20,9 +20,9 @@ export interface UserProfile {
 let cachedProfile: UserProfile | null = null;
 let cachedUserId: string | null = null;
 
-async function fetchProfile(userId: string): Promise<UserProfile | null> {
+async function fetchProfile(userId: string): Promise<{ profile: UserProfile | null; transientError: boolean }> {
   if (cachedUserId === userId && cachedProfile) {
-    return cachedProfile;
+    return { profile: cachedProfile, transientError: false };
   }
 
   const supabase = createClient();
@@ -37,12 +37,12 @@ async function fetchProfile(userId: string): Promise<UserProfile | null> {
       console.warn("[useAuth] Failed to fetch profile (transient error):", error.message);
       // If we already have a cached profile for this user, do NOT wipe it out
       if (cachedUserId === userId && cachedProfile) {
-        return cachedProfile;
+        return { profile: cachedProfile, transientError: false };
       }
-      return null;
+      return { profile: null, transientError: true };
     }
 
-    if (!data) return null;
+    if (!data) return { profile: null, transientError: false };
     const row = data as {
       id: string;
       full_name: string | null;
@@ -63,11 +63,11 @@ async function fetchProfile(userId: string): Promise<UserProfile | null> {
     };
     cachedUserId = userId;
     cachedProfile = profile;
-    return profile;
+    return { profile, transientError: false };
   } catch (err) {
     console.warn("[useAuth] Unexpected profile fetch error:", err);
-    if (cachedUserId === userId && cachedProfile) return cachedProfile;
-    return null;
+    if (cachedUserId === userId && cachedProfile) return { profile: cachedProfile, transientError: false };
+    return { profile: null, transientError: true };
   }
 }
 
@@ -80,25 +80,39 @@ export function useAuth() {
   useEffect(() => {
     const supabase = createClient();
 
-    async function loadSession() {
-      // getSession() checks local storage/cookies first without an unneeded roundtrip
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-      const currentUser = session?.user ?? null;
-      setUser(currentUser);
+    function clearAuth() {
+      cachedProfile = null;
+      cachedUserId = null;
+      setUser(null);
+      setProfile(null);
+      setRole("guest");
+    }
 
-      if (currentUser) {
-        const p = await fetchProfile(currentUser.id);
-        if (p) {
-          setProfile(p);
-          setRole(p.role);
+    async function loadSession() {
+      // Server-verified user check so deleted/invalidated accounts cannot linger
+      const {
+        data: { user: verifiedUser },
+        error: userError,
+      } = await supabase.auth.getUser();
+
+      if (userError || !verifiedUser) {
+        if (userError && !userError.message.toLowerCase().includes("session")) {
+          await supabase.auth.signOut().catch(() => {});
         }
-      } else {
-        cachedProfile = null;
-        cachedUserId = null;
-        setProfile(null);
-        setRole("guest");
+        clearAuth();
+        setLoading(false);
+        return;
+      }
+
+      setUser(verifiedUser);
+      const { profile: p, transientError } = await fetchProfile(verifiedUser.id);
+      if (p) {
+        setProfile(p);
+        setRole(p.role);
+      } else if (!transientError) {
+        // Session exists in auth.users but profile row was deleted
+        await supabase.auth.signOut().catch(() => {});
+        clearAuth();
       }
       setLoading(false);
     }
@@ -116,10 +130,7 @@ export function useAuth() {
 
       if (currentUser) {
         if (event === "SIGNED_OUT") {
-          cachedProfile = null;
-          cachedUserId = null;
-          setProfile(null);
-          setRole("guest");
+          clearAuth();
           setLoading(false);
           return;
         }
@@ -130,16 +141,16 @@ export function useAuth() {
           cachedUserId = null;
         }
 
-        const p = await fetchProfile(currentUser.id);
+        const { profile: p, transientError } = await fetchProfile(currentUser.id);
         if (p) {
           setProfile(p);
           setRole(p.role);
+        } else if (!transientError) {
+          await supabase.auth.signOut().catch(() => {});
+          clearAuth();
         }
       } else {
-        cachedProfile = null;
-        cachedUserId = null;
-        setProfile(null);
-        setRole("guest");
+        clearAuth();
       }
       setLoading(false);
     });

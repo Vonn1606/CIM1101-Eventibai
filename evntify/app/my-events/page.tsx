@@ -165,10 +165,13 @@ export default async function MyEventsPage({ searchParams }: MyEventsPageProps) 
     const isWaitlisted = r.status === "waitlisted";
     return {
       id: r.id,
+      slug: r.event.slug,
       headerLabel: isWaitlisted ? "Waitlisted in queue" : "Registered event",
       headerColor: isWaitlisted ? "bg-amber-700" : "bg-charcoal",
       featured: false,
       date: formatDate(r.event.starts_at),
+      startsAt: r.event.starts_at,
+      endsAt: r.event.ends_at,
       title: r.event.title,
       description: r.event.category ?? "",
       qrCode: isWaitlisted ? "" : r.ticket_code,

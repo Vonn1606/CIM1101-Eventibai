@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
   ChevronDown,
@@ -14,6 +14,7 @@ import {
   Loader2,
 } from "lucide-react";
 import { submitEvent } from "@/app/actions/events";
+import { MIN_LEAD_DAYS, getManilaFutureIsoDate } from "@/lib/events";
 
 export type VenueOption = {
   id: string;
@@ -82,9 +83,7 @@ function CeSectionHeader({
 }
 
 function getFutureIsoDate(daysFromNow: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + daysFromNow);
-  return d.toISOString().split("T")[0];
+  return getManilaFutureIsoDate(daysFromNow);
 }
 
 /* ---------- Main component ---------- */
@@ -97,8 +96,11 @@ export default function CreateEventForm({
   defaultCollegeId,
 }: CreateEventFormProps) {
   const router = useRouter();
+  const [isPending, startTransition] = useTransition();
+  const submittingRef = useRef(false);
+  const idempotencyKeyRef = useRef<string | null>(null);
 
-  const [minEventDate] = useState(() => getFutureIsoDate(7));
+  const [minEventDate] = useState(() => getFutureIsoDate(MIN_LEAD_DAYS));
 
   const initialOrgId = defaultOrganizationId ?? organizations[0]?.id ?? "";
   const initialOrgCollegeId =
@@ -112,10 +114,10 @@ export default function CreateEventForm({
     collegeId: initialOrgCollegeId,
     venueId: venues[0]?.id ?? "",
     venue: venues[0]?.name ?? "",
-    date: getFutureIsoDate(7),
+    date: getFutureIsoDate(MIN_LEAD_DAYS),
     start: "13:00",
     end: "17:00",
-    registrationDeadline: getFutureIsoDate(5),
+    registrationDeadline: getFutureIsoDate(Math.max(1, MIN_LEAD_DAYS - 2)),
     capacity: venues[0]?.capacity ? Math.min(100, venues[0].capacity) : 100,
     tier: "Free RSVP",
     memo: "",
@@ -129,6 +131,8 @@ export default function CreateEventForm({
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [submittedNotice, setSubmittedNotice] = useState<string | null>(null);
+  const isBusy = submitting || isPending;
 
   const selectedVenue = venues.find(
     (v) => v.id === form.venueId || v.name === form.venue
@@ -156,52 +160,91 @@ export default function CreateEventForm({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitting(true);
-    setError(null);
+    if (submittingRef.current || isBusy) return;
 
     // Client validation
+    if (form.date < minEventDate) {
+      setError(`Events must be submitted at least ${MIN_LEAD_DAYS} days in advance.`);
+      return;
+    }
+
     if (form.end <= form.start) {
       setError("Event end time must be after the start time.");
-      setSubmitting(false);
       return;
     }
 
     if (form.registrationDeadline && form.registrationDeadline > form.date) {
       setError("Registration deadline cannot be after the event date.");
-      setSubmitting(false);
       return;
     }
 
-    const res = await submitEvent({
-      title: form.name,
-      category: form.category,
-      description: form.description,
-      organizationId: form.organizationId || undefined,
-      collegeId: form.collegeId || undefined,
-      venueId: form.venueId || undefined,
-      venue: form.venue,
-      date: form.date,
-      startTime: form.start,
-      endTime: form.end,
-      registrationDeadline: form.registrationDeadline || undefined,
-      capacity: Number(form.capacity),
-      tier: form.tier,
-      memo: form.memo || undefined,
-      doorsOpenNote: form.doorsOpenNote || undefined,
-      coordinatorName: form.coordinatorName || undefined,
-      coordinatorEmail: form.coordinatorEmail || undefined,
-      coordinatorPhone: form.coordinatorPhone || undefined,
-      bannerColor: form.bannerColor,
-      qrEnabled: form.qrEnabled,
-    });
+    submittingRef.current = true;
+    setSubmitting(true);
+    setError(null);
+    setSubmittedNotice(null);
 
-    if (res.error) {
-      setError(res.error);
-      setSubmitting(false);
-      return;
+    if (!idempotencyKeyRef.current) {
+      idempotencyKeyRef.current =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? crypto.randomUUID().slice(0, 8)
+          : Date.now().toString(36);
     }
 
-    router.push("/organizer-dashboard?created=true");
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          reject(new Error("Request timed out. Please check your connection and try again."));
+        }, 20000);
+      });
+
+      const res = await Promise.race([
+        submitEvent({
+          title: form.name,
+          category: form.category,
+          description: form.description,
+          organizationId: form.organizationId || undefined,
+          collegeId: form.collegeId || undefined,
+          venueId: form.venueId || undefined,
+          venue: form.venue,
+          date: form.date,
+          startTime: form.start,
+          endTime: form.end,
+          registrationDeadline: form.registrationDeadline || undefined,
+          capacity: Number(form.capacity),
+          tier: form.tier,
+          memo: form.memo || undefined,
+          doorsOpenNote: form.doorsOpenNote || undefined,
+          coordinatorName: form.coordinatorName || undefined,
+          coordinatorEmail: form.coordinatorEmail || undefined,
+          coordinatorPhone: form.coordinatorPhone || undefined,
+          bannerColor: form.bannerColor,
+          qrEnabled: form.qrEnabled,
+          idempotencyKey: idempotencyKeyRef.current,
+        }),
+        timeoutPromise,
+      ]);
+
+      if (res.error) {
+        setError(res.error);
+        return;
+      }
+
+      setSubmittedNotice("Event submitted for SAO review! Redirecting to dashboard...");
+      startTransition(() => {
+        router.replace("/organizer-dashboard?created=true");
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.includes("timed out")
+          ? err.message
+          : "Something went wrong. Please try again.";
+      setError(msg);
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+      submittingRef.current = false;
+      setSubmitting(false);
+    }
   };
 
   const dateMonthStr = (() => {
@@ -235,6 +278,16 @@ export default function CreateEventForm({
           </span>
         </div>
       </div>
+
+      {submittedNotice && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mb-4 flex items-center gap-2 rounded-lg bg-emerald-50 p-3 text-sm text-emerald-800 border border-emerald-200"
+        >
+          <span>{submittedNotice}</span>
+        </div>
+      )}
 
       {error && (
         <div className="mb-4 flex items-center gap-2 rounded-lg bg-red-50 p-3 text-sm text-red-700 border border-red-200">
@@ -345,22 +398,35 @@ export default function CreateEventForm({
             <div className="ce-field">
               <CeLabel>Academic Department / College</CeLabel>
               <div className="ce-select-wrap">
-                <select
-                  value={form.collegeId}
-                  onChange={(e) => set("collegeId", e.target.value)}
-                  required
-                >
-                  <option value="">Select college...</option>
-                  {colleges.length > 0 ? (
-                    colleges.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))
-                  ) : (
-                    <option value="">General Academic Department</option>
-                  )}
-                </select>
+                {(() => {
+                  const selectedOrg = organizations.find((o) => o.id === form.organizationId);
+                  const isDerived = Boolean(selectedOrg?.college_id);
+                  return (
+                    <select
+                      value={form.collegeId}
+                      onChange={(e) => set("collegeId", e.target.value)}
+                      disabled={isDerived}
+                      aria-readonly={isDerived}
+                      title={
+                        isDerived
+                          ? "Derived automatically from the selected organization"
+                          : "Select academic department"
+                      }
+                      required
+                    >
+                      <option value="">Select college...</option>
+                      {colleges.length > 0 ? (
+                        colleges.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))
+                      ) : (
+                        <option value="">General Academic Department</option>
+                      )}
+                    </select>
+                  );
+                })()}
                 <ChevronDown size={14} className="ce-chev" />
               </div>
             </div>
@@ -629,16 +695,16 @@ export default function CreateEventForm({
               type="button"
               className="ce-btn ce-btn-ghost"
               onClick={() => router.push("/organizer-dashboard")}
-              disabled={submitting}
+              disabled={isBusy}
             >
               Cancel
             </button>
             <button
               type="submit"
               className="ce-btn ce-btn-primary"
-              disabled={submitting}
+              disabled={isBusy}
             >
-              {submitting ? (
+              {isBusy ? (
                 <>
                   <Loader2 size={12} className="animate-spin" /> Submitting for Review...
                 </>
