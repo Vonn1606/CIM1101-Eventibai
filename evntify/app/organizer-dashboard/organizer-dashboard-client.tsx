@@ -7,7 +7,8 @@ import { toggleCheckIn, updateEvent, cancelEvent, checkInByTicketCode, fetchOrgR
 import { setActiveOrganization } from "@/app/actions/organization";
 import { sendBroadcast, getBroadcastLogs } from "@/app/actions/broadcasts";
 import type { BroadcastLogItem } from "@/app/actions/broadcasts";
-import type { OrgEvent, OrgRosterStudent } from "@/lib/db/organizer";
+import type { OrgEvent, OrgEventStatus, OrgRosterStudent } from "@/lib/db/organizer";
+import { getInitials } from "@/lib/utils";
 import ProfileDropdown from "@/component/auth/profile-dropdown";
 import BrandLink from "@/component/layout/brand-link";
 import NotificationBell from "@/component/ui/notification-bell";
@@ -59,12 +60,12 @@ const QUICK_PRESETS = [
   {
     id: "doors-open",
     label: "Doors open 15m",
-    text: "Doors open in 15 mins! Have your student QR codes ready for fast gate tap at Tan Yan Kee 11th Flr.",
+    text: "Doors open in 15 mins! Have your student QR codes ready for fast gate tap at the venue.",
   },
   {
     id: "swag-booth",
     label: "Swag at Booth",
-    text: "Limited edition LITS sticker packs & lanyards are now available at Booth #4 foyer. Claim with your event pass!",
+    text: "Limited edition organization sticker packs & lanyards are now available at the registration booth. Claim with your event pass!",
   },
   {
     id: "room-change",
@@ -91,6 +92,7 @@ interface OrganizerDashboardClientProps {
   venues?: Array<{ id: string; name: string; capacity: number }>;
   organizations?: UserOrganization[];
   activeOrgId?: string;
+  initialCreated?: boolean;
 }
 
 export default function OrganizerDashboardClient({
@@ -101,6 +103,7 @@ export default function OrganizerDashboardClient({
   venues = [],
   organizations = [],
   activeOrgId,
+  initialCreated = false,
 }: OrganizerDashboardClientProps) {
   // Navigation & View state
   const router = useRouter();
@@ -136,11 +139,24 @@ export default function OrganizerDashboardClient({
     setEvents(initialEvents);
   }
 
+  const initialPreferredRosterEvent =
+    initialEvents.find((e) => e.status === "live" || e.status === "soldout" || e.status === "completed") ??
+    initialEvents[0];
+  const initialRosterKey = initialPreferredRosterEvent?.id
+    ? `${activeOrgId ?? "init"}:${initialPreferredRosterEvent.id}`
+    : null;
+
   const [roster, setRoster] = useState<OrgRosterStudent[]>(initialRoster);
-  const [settledRosterKey, setSettledRosterKey] = useState<string | null>(null);
-  const rosterLoadedKeyRef = useRef<string | null>(null);
+  const [prevInitialRoster, setPrevInitialRoster] = useState<OrgRosterStudent[]>(initialRoster);
+  const [settledRosterKey, setSettledRosterKey] = useState<string | null>(initialRosterKey);
+  const rosterLoadedKeyRef = useRef<string | null>(initialRosterKey);
+  if (initialRoster !== prevInitialRoster) {
+    setPrevInitialRoster(initialRoster);
+    setRoster(initialRoster);
+    setSettledRosterKey(initialRosterKey);
+  }
   const [broadcastMessage, setBroadcastMessage] = useState(
-    "Doors open in 15 mins! Have your student QR codes ready for fast gate tap at Tan Yan Kee 11th Flr."
+    "Doors open in 15 mins! Have your student QR codes ready for fast gate tap at the venue."
   );
   const [activeChannels, setActiveChannels] = useState<{ [key: string]: boolean }>({
     push: true,
@@ -160,8 +176,17 @@ export default function OrganizerDashboardClient({
   const [headerSearch, setHeaderSearch] = useState("");
 
   // Notification / Toast Feedback
-  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(
+    initialCreated ? "Event submitted for SAO review!" : null
+  );
   const [nfcSimulating, setNfcSimulating] = useState(false);
+
+  useEffect(() => {
+    if (!initialCreated) return;
+    window.history.replaceState(null, "", "/organizer-dashboard");
+    const t = setTimeout(() => setToastMessage(null), 4000);
+    return () => clearTimeout(t);
+  }, [initialCreated]);
 
   // Modal State
   const [quickCheckinOpen, setQuickCheckinOpen] = useState(false);
@@ -176,6 +201,10 @@ export default function OrganizerDashboardClient({
   // Load roster for the selected event (or default live/first event) on mount & when selection/org changes
   useEffect(() => {
     if (!targetRosterEvent?.id || !rosterLoadKey) return;
+    if (settledRosterKey === rosterLoadKey) {
+      rosterLoadedKeyRef.current = rosterLoadKey;
+      return;
+    }
     if (rosterLoadedKeyRef.current === rosterLoadKey) return;
 
     let cancelled = false;
@@ -195,7 +224,7 @@ export default function OrganizerDashboardClient({
     return () => {
       cancelled = true;
     };
-  }, [targetRosterEvent, rosterLoadKey]);
+  }, [targetRosterEvent, rosterLoadKey, settledRosterKey]);
   // const [qrModalEvent, setQrModalEvent] = useState<EventItem | null>(null);
   const [editModalEvent, setEditModalEvent] = useState<EventItem | null>(null);
   const [editSaving, setEditSaving] = useState(false);
@@ -321,16 +350,21 @@ export default function OrganizerDashboardClient({
   };
 
   // Filtered Registry Events
+  const isArchivedStatus = (status: OrgEventStatus) =>
+    status === "archived" || status === "completed" || status === "cancelled" || status === "declined";
+
   const filteredEvents = useMemo(() => {
     let list = events;
-    if (registryFilter === "active") {
+    if (registryFilter === "all") {
+      list = list.filter((e) => !isArchivedStatus(e.status));
+    } else if (registryFilter === "active") {
       list = list.filter((e) => e.status === "live" || e.status === "soldout");
     } else if (registryFilter === "needs_action") {
       list = list.filter((e) => e.status === "returned");
     } else if (registryFilter === "sao") {
       list = list.filter((e) => e.status === "pending");
     } else if (registryFilter === "archived") {
-      list = list.filter((e) => e.status === "archived" || e.status === "completed" || e.status === "cancelled" || e.status === "declined");
+      list = list.filter((e) => isArchivedStatus(e.status));
     }
 
     if (headerSearch.trim()) {
@@ -449,11 +483,10 @@ export default function OrganizerDashboardClient({
                               router.refresh();
                             });
                           }}
-                          className={`w-full flex items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium transition cursor-pointer text-left ${
-                            isCurrent
+                          className={`w-full flex items-center justify-between rounded-xl px-2.5 py-2 text-xs font-medium transition cursor-pointer text-left ${isCurrent
                               ? "bg-[#F8EFEA] text-[#651C32] font-semibold"
                               : "text-[#1E1B19] hover:bg-[#FAF5F2]"
-                          }`}
+                            }`}
                         >
                           <span className="truncate">{org.name}</span>
                           {isCurrent && <span className="size-1.5 rounded-full bg-[#651C32]" />}
@@ -617,17 +650,18 @@ export default function OrganizerDashboardClient({
                 aria-label="Account menu"
                 aria-expanded={profileDropdownOpen}
               >
-                LT
+                {getInitials(organizerName)}
               </button>
               {profileDropdownOpen && (
                 <ProfileDropdown
                   name={
+                    organizerName ||
                     user?.user_metadata?.full_name ||
                     user?.user_metadata?.name ||
                     user?.email?.split("@")[0] ||
                     "Organizer"
                   }
-                  role="Organizer"
+                  role={displayOrgRole}
                   onClose={() => setProfileDropdownOpen(false)}
                 />
               )}
@@ -638,7 +672,7 @@ export default function OrganizerDashboardClient({
         {/* Page Main Content Area */}
         <main className="mx-auto max-w-[1100px] px-4 py-8 sm:px-8 space-y-8">
           {/* ================================================================
-              PAGE HEADER: "{organizerName ? `Hey ${organizerName} !` : "Hey User !"}" Greeting & Action Buttons
+              PAGE HEADER: Greeting & Action Buttons
               ================================================================ */}
           <section className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1">
@@ -649,7 +683,7 @@ export default function OrganizerDashboardClient({
                     fontFamily: "var(--font-playfair), var(--font-newsreader), Georgia, serif",
                   }}
                 >
-                  {organizerName ? `Hey ${organizerName} !` : "Hey User !"}
+                  {organizerName ? `Hey, ${organizerName}!` : "Hey, Organizer!"}
                 </h1>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-[#FAD6DC] bg-[#FDF0F2] px-3 py-1 text-xs font-semibold text-[#8C233C]">
                   <span className="size-1.5 rounded-full bg-[#107E59] animate-pulse" />
@@ -657,7 +691,9 @@ export default function OrganizerDashboardClient({
                 </span>
               </div>
               <div className="flex items-center gap-2 text-xs text-[#7A6B68]">
-                <span className="font-semibold text-[#1E1B19]">LITS Executive Board</span>
+                <span className="font-semibold text-[#1E1B19]">
+                  {displayOrgRole} · {displayOrgName}
+                </span>
                 <span>—</span>
                 <span className="rounded-full bg-[#FCECEF] px-2 py-0.5 text-[11px] font-semibold text-[#8C233C]">
                   Org Mode Active
@@ -704,7 +740,7 @@ export default function OrganizerDashboardClient({
                     fontFamily: "var(--font-playfair), var(--font-newsreader), Georgia, serif",
                   }}
                 >
-                  {checkedInCount.toLocaleString()}
+                  {checkedInCount.toLocaleString("en-US")}
                 </span>
                 <div className="text-[10px] leading-tight text-[#8A7B78] flex flex-col font-medium">
                   <span>total</span>
@@ -747,7 +783,7 @@ export default function OrganizerDashboardClient({
               </div>
               <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[#8C233C]">
                 <span className="size-2 rounded-full bg-[#8C233C]" />
-                <span>Tan Yan Kee Conf Hall is nearing!</span>
+                <span>{displayOrgName} schedule active</span>
               </div>
             </div>
 
@@ -846,7 +882,7 @@ export default function OrganizerDashboardClient({
                     : "text-[#6A5A57] hover:text-[#1E1B19]"
                     }`}
                 >
-                  All ({events.length})
+                  All ({events.filter((e) => !isArchivedStatus(e.status)).length})
                 </button>
                 <button
                   onClick={() => setRegistryFilter("active")}
@@ -1361,71 +1397,71 @@ export default function OrganizerDashboardClient({
                     </tr>
                   ) : (
                     filteredRoster.map((student) => (
-                    <tr key={student.id} className="transition hover:bg-[#FAF5F2]/50">
-                      {/* Attendee */}
-                      <td className="px-4 py-3.5">
-                        <div className="flex items-center gap-2.5">
-                          <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[#FCECEF] text-xs font-bold text-[#8C233C]">
-                            {student.initials}
+                      <tr key={student.id} className="transition hover:bg-[#FAF5F2]/50">
+                        {/* Attendee */}
+                        <td className="px-4 py-3.5">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex size-8 shrink-0 items-center justify-center rounded-full bg-[#FCECEF] text-xs font-bold text-[#8C233C]">
+                              {student.initials}
+                            </div>
+                            <div>
+                              <p className="font-bold text-[#1E1B19]">{student.name}</p>
+                              <p className="text-[11px] text-[#7A6B68]">{student.yearProgram}</p>
+                            </div>
                           </div>
-                          <div>
-                            <p className="font-bold text-[#1E1B19]">{student.name}</p>
-                            <p className="text-[11px] text-[#7A6B68]">{student.yearProgram}</p>
-                          </div>
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* Student ID */}
-                      <td className="px-4 py-3.5 font-mono text-xs text-[#1E1B19]">
-                        {student.studentId}
-                      </td>
+                        {/* Student ID */}
+                        <td className="px-4 py-3.5 font-mono text-xs text-[#1E1B19]">
+                          {student.studentId}
+                        </td>
 
-                      {/* Event Track */}
-                      <td className="px-4 py-3.5 text-xs text-[#7A6B68]">
-                        {student.eventTrack}
-                      </td>
+                        {/* Event Track */}
+                        <td className="px-4 py-3.5 text-xs text-[#7A6B68]">
+                          {student.eventTrack}
+                        </td>
 
-                      {/* Registered At */}
-                      <td className="px-4 py-3.5 text-xs text-[#7A6B68]">
-                        {student.registeredAt}
-                      </td>
+                        {/* Registered At */}
+                        <td className="px-4 py-3.5 text-xs text-[#7A6B68]">
+                          {student.registeredAt}
+                        </td>
 
-                      {/* Status */}
-                      <td className="px-4 py-3.5">
-                        {student.checkedIn ? (
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E5F7F0] px-2.5 py-1 text-[10px] font-bold text-[#0E6245]">
-                            <span className="size-1.5 rounded-full bg-[#0E6245]" />
-                            Checked In
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FCECEF] px-2.5 py-1 text-[10px] font-bold text-[#C4384F]">
-                            <span className="size-1.5 rounded-full bg-[#C4384F]" />
-                            Pending Gate
-                          </span>
-                        )}
-                      </td>
+                        {/* Status */}
+                        <td className="px-4 py-3.5">
+                          {student.checkedIn ? (
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#E5F7F0] px-2.5 py-1 text-[10px] font-bold text-[#0E6245]">
+                              <span className="size-1.5 rounded-full bg-[#0E6245]" />
+                              Checked In
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1.5 rounded-full bg-[#FCECEF] px-2.5 py-1 text-[10px] font-bold text-[#C4384F]">
+                              <span className="size-1.5 rounded-full bg-[#C4384F]" />
+                              Pending Gate
+                            </span>
+                          )}
+                        </td>
 
-                      {/* Gate Action */}
-                      <td className="px-4 py-3.5 text-right">
-                        {student.checkedIn ? (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleCheckin(student.studentId)}
-                            className="rounded-lg border border-[#E8DFD8] bg-[#FAF5F2] px-3.5 py-1.5 text-xs font-semibold text-[#2C181C] transition hover:bg-[#F2ECE8] active:scale-95 cursor-pointer"
-                          >
-                            Undo
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleCheckin(student.studentId)}
-                            className="rounded-lg bg-[#651C32] px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-[#521325] active:scale-95 cursor-pointer"
-                          >
-                            Tap Check-in
-                          </button>
-                        )}
-                      </td>
-                    </tr>
+                        {/* Gate Action */}
+                        <td className="px-4 py-3.5 text-right">
+                          {student.checkedIn ? (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCheckin(student.studentId)}
+                              className="rounded-lg border border-[#E8DFD8] bg-[#FAF5F2] px-3.5 py-1.5 text-xs font-semibold text-[#2C181C] transition hover:bg-[#F2ECE8] active:scale-95 cursor-pointer"
+                            >
+                              Undo
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleCheckin(student.studentId)}
+                              className="rounded-lg bg-[#651C32] px-3.5 py-1.5 text-xs font-semibold text-white shadow-2xs transition hover:bg-[#521325] active:scale-95 cursor-pointer"
+                            >
+                              Tap Check-in
+                            </button>
+                          )}
+                        </td>
+                      </tr>
                     ))
                   )}
                 </tbody>
@@ -1523,12 +1559,12 @@ export default function OrganizerDashboardClient({
                         prev.map((s) =>
                           s.studentId === res.studentNumber
                             ? {
-                                ...s,
-                                checkedIn: true,
-                                checkedInTime:
-                                  res.checkedInTime ??
-                                  new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-                              }
+                              ...s,
+                              checkedIn: true,
+                              checkedInTime:
+                                res.checkedInTime ??
+                                new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                            }
                             : s
                         )
                       );
@@ -1574,10 +1610,10 @@ export default function OrganizerDashboardClient({
                           prev.map((s) =>
                             s.studentId === res.studentNumber
                               ? {
-                                  ...s,
-                                  checkedIn: true,
-                                  checkedInTime: res.checkedInTime ?? new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-                                }
+                                ...s,
+                                checkedIn: true,
+                                checkedInTime: res.checkedInTime ?? new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                              }
                               : s
                           )
                         );

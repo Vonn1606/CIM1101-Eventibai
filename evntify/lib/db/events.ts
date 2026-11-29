@@ -1,6 +1,7 @@
 import { createClient } from "@/lib/supabase/server";
 import type { EventDetail, FeaturedEvent, CampusEvent } from "@/types/events";
 import type { DepartmentId } from "@/lib/department";
+import { isEventConcluded } from "@/lib/events";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -47,7 +48,7 @@ function rowToEventDetail(row: any, stats: StatsMap = {}): EventDetail {
   const startsAtMs = startsAt ? startsAt.getTime() : 0;
   const endsAtMs = row.ends_at ? new Date(row.ends_at).getTime() : startsAtMs + 2 * 60 * 60 * 1000;
   const isOngoing = nowMs >= startsAtMs && nowMs <= endsAtMs;
-  const isConcluded = (row.ends_at && nowMs > endsAtMs) || (row.status === "completed" || row.status === "concluded");
+  const isConcluded = isEventConcluded(row);
 
   return {
     id: row.slug,
@@ -64,6 +65,8 @@ function rowToEventDetail(row: any, stats: StatsMap = {}): EventDetail {
     category: row.category ?? "",
     date: dateStr,
     time: timeStr,
+    startsAt: row.starts_at ?? undefined,
+    endsAt: row.ends_at ?? undefined,
     doorsOpen: row.doors_open_note ?? "Doors open 30 minutes before start",
     venue: venue?.name ?? "",
     venueDetails: venue?.details ?? "",
@@ -123,16 +126,15 @@ function rowToCampusEvent(row: any, stats: StatsMap = {}): CampusEvent {
     : "";
   const venueShort = row.venues?.name ?? "";
 
-  const nowMs = Date.now();
-  const startsAtMs = startsAt ? startsAt.getTime() : 0;
-  const endsAtMs = row.ends_at ? new Date(row.ends_at).getTime() : startsAtMs + 2 * 60 * 60 * 1000;
-  const isConcluded = (row.ends_at && nowMs > endsAtMs) || (row.status === "completed" || row.status === "concluded");
+  const isConcluded = isEventConcluded(row);
 
   return {
     id: row.slug,
     code: row.code ?? "",
     org: row.organizations?.initials ?? row.organizations?.short_name ?? "",
+    orgName: row.organizations?.name ?? "",
     title: row.title,
+    summary: row.summary ?? "",
     date: startsAt ? `${dateStr} · ${venueShort}` : venueShort,
     venue: venueShort,
     seatsLeft,
@@ -141,6 +143,7 @@ function rowToCampusEvent(row: any, stats: StatsMap = {}): CampusEvent {
     department: (row.colleges?.slug as DepartmentId) ?? undefined,
     tag: row.category ?? undefined,
     startsAt: row.starts_at ?? undefined,
+    endsAt: row.ends_at ?? undefined,
     createdAt: row.created_at ?? undefined,
     status: isConcluded ? "completed" : "open",
   };
@@ -192,24 +195,70 @@ async function fetchStats(
   ) as StatsMap;
 }
 
-export async function getEvents(): Promise<CampusEvent[]> {
+export async function getEvents(options?: {
+  q?: string;
+  college?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ events: CampusEvent[]; hasMore: boolean; total: number }> {
   const supabase = await createClient();
+  const limit = Math.min(Math.max(options?.limit ?? 24, 1), 100);
+  const offset = Math.max(options?.offset ?? 0, 0);
+  const q = (options?.q ?? "").trim().toLowerCase();
+  const college = (options?.college ?? "").trim().toLowerCase();
+  const nowIso = new Date().toISOString();
+
   const { data, error } = await supabase
     .from("events")
     .select(EVENT_SELECT)
     .eq("approval", "approved")
-    .not("status", "in", "(draft,suspended,cancelled)")
+    .not("status", "in", "(draft,suspended,cancelled,completed)")
+    .or(`ends_at.gte.${nowIso},ends_at.is.null`)
     .order("starts_at", { ascending: true })
-    .limit(20);
+    .limit(250);
 
   if (error) {
     console.error("[getEvents]", error.message);
-    return [];
+    return { events: [], hasMore: false, total: 0 };
   }
-  const rows = data ?? [];
-  const ids = (rows as Array<{ id: string }>).map((r) => r.id);
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const activeRows = (data ?? []).filter((r: any) => !isEventConcluded(r));
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const filteredRows = activeRows.filter((r: any) => {
+    if (college && college !== "all" && (r.colleges?.slug ?? "").toLowerCase() !== college) {
+      return false;
+    }
+    if (q) {
+      const haystacks = [
+        r.title,
+        r.summary,
+        r.organizations?.name,
+        r.organizations?.short_name,
+        r.organizations?.initials,
+        r.venues?.name,
+      ]
+        .filter((v): v is string => typeof v === "string" && v.length > 0)
+        .map((v) => v.toLowerCase());
+      if (!haystacks.some((h) => h.includes(q))) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  const total = filteredRows.length;
+  const pageRows = filteredRows.slice(offset, offset + limit);
+  const hasMore = offset + pageRows.length < total;
+
+  const ids = (pageRows as Array<{ id: string }>).map((r) => r.id);
   const stats = await fetchStats(supabase, ids);
-  return rows.map((r) => rowToCampusEvent(r, stats));
+  return {
+    events: pageRows.map((r) => rowToCampusEvent(r, stats)),
+    hasMore,
+    total,
+  };
 }
 
 export async function getEventBySlug(slug: string): Promise<EventDetail | null> {
@@ -237,15 +286,18 @@ export async function getFeaturedEvents(): Promise<FeaturedEvent[]> {
     .select(EVENT_SELECT)
     .eq("approval", "approved")
     .not("status", "in", "(draft,suspended,cancelled,completed)")
-    .gte("starts_at", nowIso)
+    .or(`ends_at.gte.${nowIso},ends_at.is.null`)
     .eq("is_featured", true)
     .order("featured_rank", { ascending: true })
-    .limit(5);
+    .limit(10);
 
-  if (featured && featured.length > 0) {
-    const ids = (featured as Array<{ id: string }>).map((r) => r.id);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const activeFeatured = (featured ?? []).filter((r: any) => !isEventConcluded(r)).slice(0, 5);
+
+  if (activeFeatured.length > 0) {
+    const ids = (activeFeatured as Array<{ id: string }>).map((r) => r.id);
     const stats = await fetchStats(supabase, ids);
-    return featured.map((row) => {
+    return activeFeatured.map((row) => {
       const detail = rowToEventDetail(row, stats);
       return {
         id: detail.id,
@@ -267,11 +319,12 @@ export async function getFeaturedEvents(): Promise<FeaturedEvent[]> {
     .select(EVENT_SELECT)
     .eq("approval", "approved")
     .eq("status", "open")
-    .gte("starts_at", nowIso)
+    .or(`ends_at.gte.${nowIso},ends_at.is.null`)
     .order("starts_at", { ascending: true })
-    .limit(2);
+    .limit(6);
 
-  const fallbackRows = fallback ?? [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const fallbackRows = (fallback ?? []).filter((r: any) => !isEventConcluded(r)).slice(0, 2);
   const ids = (fallbackRows as Array<{ id: string }>).map((r) => r.id);
   const stats = await fetchStats(supabase, ids);
 

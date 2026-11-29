@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 
@@ -12,15 +13,44 @@ export default function ResetPasswordPage() {
   const [success, setSuccess] = useState(false);
   const [loading, setLoading] = useState(false);
   const [ready, setReady] = useState(false);
+  const [expired, setExpired] = useState(false);
 
   useEffect(() => {
-    // Supabase sets the session from the URL hash after the redirect
     const supabase = createClient();
-    supabase.auth.onAuthStateChange((event) => {
-      if (event === "PASSWORD_RECOVERY") {
+    let resolved = false;
+
+    const params = new URLSearchParams(window.location.search);
+    const hasUrlError = Boolean(params.get("error"));
+
+    const { data: sub } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "PASSWORD_RECOVERY" || (event === "SIGNED_IN" && session)) {
+        resolved = true;
         setReady(true);
+        setExpired(false);
       }
     });
+
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session) {
+        resolved = true;
+        setReady(true);
+        setExpired(false);
+      } else if (hasUrlError) {
+        resolved = true;
+        setExpired(true);
+      }
+    });
+
+    const timeout = setTimeout(() => {
+      if (!resolved) {
+        setExpired(true);
+      }
+    }, 4000);
+
+    return () => {
+      sub.subscription.unsubscribe();
+      clearTimeout(timeout);
+    };
   }, []);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -68,6 +98,21 @@ export default function ResetPasswordPage() {
             aria-live="polite"
           >
             ✓ Password updated! Redirecting to sign in…
+          </div>
+        ) : expired ? (
+          <div className="flex flex-col gap-4 text-center py-2">
+            <div
+              className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 text-xs text-rose-700 font-medium"
+              role="alert"
+            >
+              This password reset link is invalid or has expired. Please request a new one.
+            </div>
+            <Link
+              href="/forgot-password"
+              className="w-full h-11 bg-[#F5F4F2] hover:bg-[#EBE9E6] text-neutral-800 font-semibold text-xs sm:text-sm rounded-xl transition flex items-center justify-center border border-neutral-200/80"
+            >
+              Request New Reset Link
+            </Link>
           </div>
         ) : !ready ? (
           <div className="text-sm text-neutral-500 text-center py-4">

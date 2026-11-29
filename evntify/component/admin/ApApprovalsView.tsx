@@ -70,7 +70,7 @@ function mapToProposal(a: ApprovalItem): Proposal {
     endorsements: a.endorsements ?? [],
     submittedBy: `Submitted by ${a.submittedBy}`,
     updated: a.decidedAt
-      ? `Decided ${new Date(a.decidedAt).toLocaleDateString()}`
+      ? `Decided ${new Date(a.decidedAt).toLocaleDateString("en-US", { timeZone: "Asia/Manila", month: "short", day: "numeric", year: "numeric" })}`
       : "",
     banner: "linear-gradient(135deg,#233144,#8B263E)",
     status: isApproved

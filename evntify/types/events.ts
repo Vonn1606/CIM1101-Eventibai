@@ -16,7 +16,9 @@ export type CampusEvent = {
     id: string;
     code: string; // big faded label on the banner, e.g. "TYK•11"
     org: string;
+    orgName?: string;            // full organization name for search
     title: string;
+    summary?: string;
     venue: string;
     seatsLeft: number;
     bannerColor: string; // any CSS colour; swap for an <img> later
@@ -24,6 +26,7 @@ export type CampusEvent = {
     department?: DepartmentId;   // which college it belongs to
     tag?: string;                // small pill on the card, e.g. "Hackathon"
     startsAt?: string;           // ISO date-time, replaces `date`
+    endsAt?: string;             // ISO date-time
     createdAt?: string;          // for the "Recently Added" sort
     status?: "open" | "completed" | "concluded";
     date: string;
@@ -50,6 +53,8 @@ export type EventDetail = {
     category: string;
     date: string;
     time: string;
+    startsAt?: string;
+    endsAt?: string;
     doorsOpen: string;
     venue: string;
     venueDetails: string;

@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { registerSchema } from "@/lib/validations";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
+import { isEventConcluded } from "@/lib/events";
 
 export type RegistrationResult = {
   error?: string;
@@ -23,7 +24,22 @@ export async function registerForEvent(
   } = await supabase.auth.getUser();
   if (authError || !user) return { error: "You must be signed in to register." };
 
-  // 2. Validate input
+  // 2. Verify active profile exists
+  const { data: prof, error: profErr } = await supabase
+    .from("profiles")
+    .select("id, student_number, colleges ( slug )")
+    .eq("id", user.id)
+    .maybeSingle();
+
+  if (profErr) {
+    console.error("[registerForEvent] Profile lookup failed:", profErr.message);
+    return { error: "Could not verify your account. Please try again." };
+  }
+  if (!prof) {
+    return { error: "Your account is no longer active. Please sign up again or contact SAO." };
+  }
+
+  // 3. Validate input
   const parsed = registerSchema.safeParse(input);
   if (!parsed.success) {
     return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
@@ -38,23 +54,13 @@ export async function registerForEvent(
   let effectiveStudentNumber = studentNumber?.trim() || "";
   let effectiveCollege = college?.trim() || "";
 
-  if (!effectiveStudentNumber || !effectiveCollege) {
-    const { data: prof } = await supabase
-      .from("profiles")
-      .select("student_number, colleges ( slug )")
-      .eq("id", user.id)
-      .maybeSingle();
-
-    if (prof) {
-      if (!effectiveStudentNumber && prof.student_number) {
-        effectiveStudentNumber = prof.student_number;
-      }
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const profCollegeSlug = (prof.colleges as any)?.slug;
-      if (!effectiveCollege && profCollegeSlug) {
-        effectiveCollege = profCollegeSlug;
-      }
-    }
+  if (!effectiveStudentNumber && prof.student_number) {
+    effectiveStudentNumber = prof.student_number;
+  }
+  const profColleges = prof.colleges as { slug?: string } | null;
+  const profCollegeSlug = profColleges?.slug;
+  if (!effectiveCollege && profCollegeSlug) {
+    effectiveCollege = profCollegeSlug;
   }
 
   if (!effectiveStudentNumber) {
@@ -68,11 +74,11 @@ export async function registerForEvent(
   }
 
   // Use separate queries instead of interpolating user input into .or() (filter injection risk)
-  let ev: { id: string; slug: string; registration_deadline: string | null; status: string; starts_at: string | null } | null = null;
+  let ev: { id: string; slug: string; registration_deadline: string | null; status: string; starts_at: string | null; ends_at: string | null } | null = null;
   if (isUuid) {
     const { data } = await supabase
       .from("events")
-      .select("id, slug, registration_deadline, status, starts_at")
+      .select("id, slug, registration_deadline, status, starts_at, ends_at")
       .eq("id", inputEventId)
       .maybeSingle();
     ev = data ?? null;
@@ -83,7 +89,7 @@ export async function registerForEvent(
     const safeSlug = inputEventId.replace(/[^a-z0-9-]/gi, "");
     const { data } = await supabase
       .from("events")
-      .select("id, slug, registration_deadline, status, starts_at")
+      .select("id, slug, registration_deadline, status, starts_at, ends_at")
       .eq("slug", safeSlug)
       .maybeSingle();
     ev = data ?? null;
@@ -92,14 +98,14 @@ export async function registerForEvent(
   if (!ev) return { error: "Event not found." };
   const eventId = ev.id;
 
-  // Suspended, cancelled, or completed events cannot take registrations
+  // Suspended, cancelled, or completed/concluded events cannot take registrations
   if (ev.status === "suspended") {
     return { error: "This event has been suspended and is not accepting registrations." };
   }
   if (ev.status === "cancelled") {
     return { error: "This event has been cancelled and is not accepting registrations." };
   }
-  if (ev.status === "completed") {
+  if (isEventConcluded(ev)) {
     return { error: "This event has concluded and is no longer accepting registrations." };
   }
 
@@ -137,6 +143,9 @@ export async function registerForEvent(
 
   if (rpcError) {
     const msg = rpcError.message.toLowerCase();
+    if (msg.includes("profile not found") || msg.includes("profile user not found")) {
+      return { error: "Your account is no longer active. Please sign up again or contact SAO." };
+    }
     if (msg.includes("already registered") || msg.includes("duplicate key") || msg.includes("unique")) {
       return { error: "You are already registered for this event." };
     }
@@ -221,10 +230,13 @@ export async function cancelRegistration(
 
 export type UpcomingEvent = {
   id: string;
+  slug?: string;
   headerLabel: string;
   headerColor: string;
   featured?: boolean;
   date: string;
+  startsAt: string | null;
+  endsAt: string | null;
   title: string;
   description: string;
   qrCode: string;
@@ -257,6 +269,7 @@ export type MyRegistration = {
     slug: string;
     title: string;
     starts_at: string | null;
+    ends_at: string | null;
     venue: string;
     category: string | null;
   };
@@ -316,6 +329,7 @@ export async function getMyRegistrations(userId: string): Promise<{
         slug: ev?.slug ?? "",
         title: ev?.title ?? "",
         starts_at: ev?.starts_at ?? null,
+        ends_at: ev?.ends_at ?? null,
         venue: ev?.venues?.name ?? "",
         category: ev?.category ?? null,
       },

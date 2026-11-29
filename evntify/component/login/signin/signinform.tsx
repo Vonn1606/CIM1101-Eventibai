@@ -5,7 +5,26 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
-export default function SignInForm({ registered = false }: { registered?: boolean }) {
+const ERROR_MESSAGES: Record<string, string> = {
+  "link-invalid": "That email link is invalid or has expired. Please request a new one.",
+  "account-removed": "Your account is no longer active. Please sign up again or contact SAO.",
+};
+
+const REASON_MESSAGES: Record<string, string> = {
+  idle: "You were signed out due to inactivity.",
+};
+
+export default function SignInForm({
+  registered = false,
+  errorCode = null,
+  reason = null,
+}: {
+  registered?: boolean;
+  errorCode?: string | null;
+  reason?: string | null;
+}) {
+  const queryNotice = errorCode ? ERROR_MESSAGES[errorCode] ?? null : null;
+  const reasonNotice = reason ? REASON_MESSAGES[reason] ?? null : null;
   const router = useRouter();
   const [showPassword, setShowPassword] = useState(false);
   const [email, setEmail] = useState("");
@@ -60,10 +79,23 @@ export default function SignInForm({ registered = false }: { registered?: boolea
         </div>
       )}
 
-      {/* Error message */}
-      {error && (
-        <div className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-2.5 text-xs text-rose-700 font-medium">
-          {error}
+      {reasonNotice && !error && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="rounded-lg bg-amber-50 border border-amber-200 px-4 py-2.5 text-xs text-amber-800 font-medium"
+        >
+          {reasonNotice}
+        </div>
+      )}
+
+      {(error || queryNotice) && (
+        <div
+          role="alert"
+          aria-live="polite"
+          className="rounded-lg bg-rose-50 border border-rose-200 px-4 py-2.5 text-xs text-rose-700 font-medium"
+        >
+          {error ?? queryNotice}
         </div>
       )}
 

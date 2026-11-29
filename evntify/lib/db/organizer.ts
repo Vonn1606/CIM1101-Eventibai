@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { isEventConcluded } from "@/lib/events";
 
 /* --------------------------------------------------------------------------
    Shared types used by both the Server Component page and the Client Component
@@ -114,7 +115,7 @@ function mapEventRow(row: any, stats: Record<string, { registered_count: number;
 
   if (eventStatus === "cancelled") {
     status = "cancelled";
-  } else if (eventStatus === "completed") {
+  } else if (isEventConcluded(row)) {
     status = "completed";
   } else if (dbStatus === "approved") {
     status = registeredCount >= totalCap && totalCap > 0 ? "soldout" : "live";
@@ -222,8 +223,7 @@ export async function getOrgEvents(orgId?: string): Promise<OrgEvent[]> {
       event_approvals ( id, decision_note, decided_at, stage, is_current, revision, submitted_at )
     `)
     .eq("organization_id", resolvedOrgId)
-    .order("starts_at", { ascending: false })
-    .limit(20);
+    .order("starts_at", { ascending: false });
 
   if (error || !data || data.length === 0) return [];
 
@@ -257,11 +257,17 @@ export async function getOrgEvents(orgId?: string): Promise<OrgEvent[]> {
 /* --------------------------------------------------------------------------
    getOrgRoster – registrations for a specific event (or the most recent one)
    -------------------------------------------------------------------------- */
-export async function getOrgRoster(eventId?: string, eventCategory?: string): Promise<OrgRosterStudent[]> {
-  const supabase = await createClient();
+export async function getOrgRoster(
+  eventId?: string,
+  eventCategory?: string,
+  skipOwnershipCheck = false,
+  supabaseClient?: Awaited<ReturnType<typeof createClient>>
+): Promise<OrgRosterStudent[]> {
+  const supabase = supabaseClient ?? (await createClient());
 
-  // If eventId is provided, verify caller owns the event (or is admin)
-  if (eventId) {
+  // If eventId is provided, verify caller owns the event (or is admin) unless
+  // the call comes from a trusted server action (skipOwnershipCheck=true)
+  if (eventId && !skipOwnershipCheck) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const { data: owns } = await (supabase.rpc as any)("user_owns_event", { p_event: eventId });
     if (!owns) return [];

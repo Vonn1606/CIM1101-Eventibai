@@ -1,4 +1,4 @@
-﻿export type Json =
+export type Json =
   | string
   | number
   | boolean
@@ -784,6 +784,9 @@ export type Database = {
           is_suspended: boolean
           name: string
           short_name: string | null
+          status: string
+          suspended_at: string | null
+          suspended_reason: string | null
         }
         Insert: {
           college_id?: string | null
@@ -795,6 +798,9 @@ export type Database = {
           is_suspended?: boolean
           name: string
           short_name?: string | null
+          status?: string
+          suspended_at?: string | null
+          suspended_reason?: string | null
         }
         Update: {
           college_id?: string | null
@@ -806,6 +812,9 @@ export type Database = {
           is_suspended?: boolean
           name?: string
           short_name?: string | null
+          status?: string
+          suspended_at?: string | null
+          suspended_reason?: string | null
         }
         Relationships: [
           {
@@ -1038,18 +1047,21 @@ export type Database = {
           capacity: number
           details: string | null
           id: string
+          is_active: boolean
           name: string
         }
         Insert: {
           capacity: number
           details?: string | null
           id?: string
+          is_active?: boolean
           name: string
         }
         Update: {
           capacity?: number
           details?: string | null
           id?: string
+          is_active?: boolean
           name?: string
         }
         Relationships: []

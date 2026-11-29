@@ -28,6 +28,7 @@ import type { EventDetail } from "@/types/events";
 import { registerForEvent } from "@/app/actions/registration";
 import type { RegistrationResult } from "@/app/actions/registration";
 import { DEPARTMENTS } from "@/lib/department";
+import { buildGoogleCalendarUrl } from "@/lib/calendar";
 import "./event-details.css";
 
 export type InitialRegistration = {
@@ -89,7 +90,8 @@ export default function EventDetailsClient({ initialEvent, initialRegistration, 
 
   // Live countdown timer state 
   const [timeLeft, setTimeLeft] = useState(() => getCountdown(initialEvent.registrationDeadline));
-  const isClosed = timeLeft.closed;
+  const isConcluded = event.status === "COMPLETED";
+  const isClosed = timeLeft.closed || isConcluded;
 
   useEffect(() => {
     const tick = () => setTimeLeft(getCountdown(event.registrationDeadline));
@@ -127,12 +129,24 @@ export default function EventDetailsClient({ initialEvent, initialRegistration, 
 
   // Google Calendar Link
   const handleAddToCalendar = () => {
-    const title = encodeURIComponent(event.title);
-    const details = encodeURIComponent(
-      `${event.summary}\n\nVenue: ${event.venue}\nOrganizer: ${event.org}`
-    );
-    const location = encodeURIComponent(`${event.venue}, ${event.venueDetails}`);
-    const gcalUrl = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${title}&details=${details}&location=${location}`;
+    const eventUrl = typeof window !== "undefined" ? window.location.href : "";
+    const details = [
+      event.summary,
+      `Venue: ${event.venue}`,
+      `Organizer: ${event.org}`,
+      eventUrl ? `Event Link: ${eventUrl}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const location = [event.venue, event.venueDetails].filter(Boolean).join(", ");
+    const gcalUrl = buildGoogleCalendarUrl({
+      title: event.title,
+      startsAt: event.startsAt,
+      endsAt: event.endsAt,
+      location,
+      details,
+    });
     window.open(gcalUrl, "_blank", "noopener,noreferrer");
   };
 
@@ -330,18 +344,18 @@ export default function EventDetailsClient({ initialEvent, initialRegistration, 
                 <div className="schedule__col">
                   <div className="schedule__toprow">
                     <span className="eyebrow">DATE & TIME</span>
-                    <button
-                      type="button"
-                      onClick={handleAddToCalendar}
-                      className="chip-btn"
-                      title="Add to Google Calendar"
-                    >
-                      <Calendar size={13} className="chip-btn__icon" />
-                      <span>Add to Calendar</span>
-                    </button>
                   </div>
                   <p className="schedule__value">{event.date}</p>
                   <p className="schedule__note">{event.time}</p>
+                  <button
+                    type="button"
+                    onClick={handleAddToCalendar}
+                    className="chip-btn schedule__cal-btn"
+                    title="Add to Google Calendar"
+                  >
+                    <Calendar size={13} className="chip-btn__icon" />
+                    <span>Add to Calendar</span>
+                  </button>
                 </div>
 
                 <div className="schedule__col">
@@ -413,31 +427,50 @@ export default function EventDetailsClient({ initialEvent, initialRegistration, 
                 </div>
 
                 {/* Countdown Timer */}
-                <div className="countdown">
-                  <div className="countdown__head">
-                    <Clock size={14} className="countdown__icon" />
-                    <span className="eyebrow eyebrow--dark">
-                      {isClosed ? "REGISTRATION CLOSED" : "REGISTRATION CLOSES IN"}
-                    </span>
-                  </div>
-                  <div className="countdown__cells">
-                    <div className="countdown__cell">
-                      <span className="countdown__num">{timeLeft.days}</span>
-                      <span className="countdown__label">DAYS</span>
-                    </div>
-                    <div className="countdown__cell">
-                      <span className="countdown__num">{timeLeft.hours}</span>
-                      <span className="countdown__label">HOURS</span>
-                    </div>
-                    <div className="countdown__cell">
-                      <span className="countdown__num">{timeLeft.minutes}</span>
-                      <span className="countdown__label">MINS</span>
+                {isConcluded ? (
+                  <div className="countdown">
+                    <div className="countdown__head">
+                      <Clock size={14} className="countdown__icon" />
+                      <span className="eyebrow eyebrow--dark">THIS EVENT HAS ENDED</span>
                     </div>
                   </div>
-                </div>
+                ) : (
+                  <div className="countdown">
+                    <div className="countdown__head">
+                      <Clock size={14} className="countdown__icon" />
+                      <span className="eyebrow eyebrow--dark">
+                        {isClosed ? "REGISTRATION CLOSED" : "REGISTRATION CLOSES IN"}
+                      </span>
+                    </div>
+                    <div className="countdown__cells">
+                      <div className="countdown__cell">
+                        <span className="countdown__num">{timeLeft.days}</span>
+                        <span className="countdown__label">DAYS</span>
+                      </div>
+                      <div className="countdown__cell">
+                        <span className="countdown__num">{timeLeft.hours}</span>
+                        <span className="countdown__label">HOURS</span>
+                      </div>
+                      <div className="countdown__cell">
+                        <span className="countdown__num">{timeLeft.minutes}</span>
+                        <span className="countdown__label">MINS</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
 
                 {/* CTA Button */}
-                {isRegistered ? (
+                {isConcluded ? (
+                  <button
+                    type="button"
+                    disabled
+                    aria-disabled="true"
+                    className="cta"
+                    style={{ background: "#9ca3af", cursor: "not-allowed" }}
+                  >
+                    <span>EVENT CONCLUDED</span>
+                  </button>
+                ) : isRegistered ? (
                   <button
                     type="button"
                     onClick={() => setIsFastPassModalOpen(true)}

@@ -32,7 +32,7 @@ export default function Sidebar({ pendingApprovals }: SidebarProps) {
             : undefined
           : 3,
     },
-    { label: "Event & Organizers", icon: Users, href: "/admin/user-and-organizer" },
+    { label: "Campus Directory", icon: Users, href: "/admin/user-and-organizer" },
   ];
 
   return (
